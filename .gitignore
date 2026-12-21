@@ -1,11 +1,36 @@
-# Visual Studio 2015 user specific files
+# Visual Studio user-specific files
 .vs/
+*.user
+*.userosscache
+*.sln.docstates
+
+# JetBrains IDE settings
+.idea/
+
+# Generated VS Code C++ configuration
+.vscode/c_cpp_properties.json
+.vscode/compileCommands_*.json
+
+# Operating system and editor temporary files
+.DS_Store
+Thumbs.db
+[Dd]esktop.ini
+*~
+*.swp
+*.swo
 
 # Compiled Object files
 *.slo
 *.lo
 *.o
 *.obj
+
+# Compiler and linker outputs
+*.pdb
+*.ilk
+*.idb
+*.tlog
+*.lastbuildstate
 
 # Precompiled Headers
 *.gch
@@ -35,10 +60,13 @@
 *.xcodeproj
 *.xcworkspace
 *.sln
+*.slnx
 *.suo
 *.opensdf
 *.sdf
 *.VC.db
+*.VC.db-shm
+*.VC.db-wal
 *.VC.opendb
 
 # Precompiled Assets

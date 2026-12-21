@@ -1,8 +1,13 @@
 # [WIP] MallocBinnedInsights
-Inspector for the MallocBinned2 memory allocator used in Unreal Engine, MB3 and MBGPU won't be supported.
+An exploratory Unreal Insights plugin for understanding MallocBinned2, with
+future MallocBinned3 and MallocBinned4 models under consideration.
 
-This is an exploratory exercise to understand the Unreal Insights framework and how to attach new tooling into the ecosystem, currently this is just the simpler boilerplate to 
-inject a new window into the insights tool, will add useful things in the future hopefully.
+The current Slate interface is a **sample-data prototype**. It does not read
+memory traces, simulate an allocator, or optimize configurations. Open the
+MallocBinned2 Insights tab from the Insights Tools menu in Unreal Insights.
+Select a sample bin to inspect its details. Use the toolbar to show or hide
+the dockable Overview, Bin Inspector, Caches, and Optimizer panels.
+See the [working design](docs/ai/plan/README.md) for the architecture and open questions.
 
 Study notes for MB2 are illustrated at my [blog post](https://rawsourcecode.io/posts/illustrated-overview-mb2-allocator-part-1).
 
@@ -16,5 +21,18 @@ Development paused temporarily because I'm changing of job, hope to start again 
 
 Development still paused, job is being time demanding...
 
+## 20/12/2026
 
+Started an AI-assisted Slate UI mockup for MallocBinned Insights, using a
+Model-View-ViewModel structure. The prototype now includes:
 
+- Dockable Overview, Bin Inspector, Caches, and Optimizer panels, with a
+  toolbar to show or hide them.
+- Sample footprint graphs and selectable bin cards showing requested bytes,
+  total bin capacity, internal fragmentation, and unused bin capacity.
+- A Bin Inspector that follows the selected card, plus placeholder Caches and
+  Optimizer views.
+- Updated styling, tooltips, icons, and default floating-window sizes.
+
+The interface uses sample data only; trace analysis, allocator simulation,
+optimization, and MCP integration are not implemented yet.

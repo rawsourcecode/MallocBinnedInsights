@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Brushes/SlateRoundedBoxBrush.h"
 #include "Styling/SlateStyleMacros.h"
 #include "Styling/StyleColors.h"
 #include "Styling/SlateStyleRegistry.h"
@@ -43,6 +44,7 @@ namespace UE::Insights::MemoryProfiler::MallocBinned
 			const FVector2D Icon64(64.0f, 64.0f);
 
 			Set("MallocBinnedInsights.Icon", new IMAGE_BRUSH_SVG(TEXT("Icons/malloc_binned_insights_icon"), Icon16));
+			Set("MallocBinnedInsights.BinBadge", new FSlateRoundedBoxBrush(FLinearColor(0.10f, 0.32f, 0.52f), 12.0f));
 						
 			FSlateStyleRegistry::RegisterSlateStyle(*this);
 		}

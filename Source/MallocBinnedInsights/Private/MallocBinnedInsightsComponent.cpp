@@ -1,6 +1,7 @@
 ﻿#include "MallocBinnedInsightsComponent.h"
 
-#include "MallocBinnedInsightsStyle.h"
+#include "Styling/AppStyle.h"
+#include "Views/SMallocBinnedInsights.h"
 
 #define LOCTEXT_NAMESPACE "FMallocBinnedInsightsComponent"
 
@@ -52,13 +53,15 @@ namespace UE::Insights::MemoryProfiler::MallocBinned
 
 		if (Config.bIsAvailable)
 		{
+			FTabManager::RegisterDefaultTabWindowSize(TabId, FVector2D(1280.0, 600.0));
+
 			// Register tab spawner for the malloc binned Insights.
 			FTabSpawnerEntry& TabSpawnerEntry = FGlobalTabmanager::Get()->RegisterNomadTabSpawner(TabId,
 				FOnSpawnTab::CreateRaw(this,  &FMallocBinnedInsightsComponent::SpawnTab), 
 				FCanSpawnTab::CreateRaw(this, &FMallocBinnedInsightsComponent::CanSpawnTab))
 				.SetDisplayName(Config.TabLabel.IsSet()   ? Config.TabLabel.GetValue()   : LOCTEXT("MallocBinnedInsights_TabTitle", "MallocBinned2 Insights"))
 				.SetTooltipText(Config.TabTooltip.IsSet() ? Config.TabTooltip.GetValue() : LOCTEXT("MallocBinnedInsights_TooltipText", "Open the MallocBinned2 Insights tab"))
-				.SetIcon(Config.TabTooltip.IsSet() ? Config.TabIcon.GetValue() : FSlateStyle::Get().CreateIcon("MallocBinnedInsights.Icon"));
+				.SetIcon(Config.TabIcon.IsSet() ? Config.TabIcon.GetValue() : FSlateIcon(FAppStyle::GetAppStyleSetName(), "Icons.MemAllocTableTreeView"));
 
 			// Find the "Insights Tools" group, in the Menu dropdown
 			const TSharedRef<FWorkspaceItem>* FoundWorkspace = FGlobalTabmanager::Get()->GetLocalWorkspaceMenuRoot()->GetChildItems().FindByPredicate(
@@ -77,6 +80,7 @@ namespace UE::Insights::MemoryProfiler::MallocBinned
 	void FMallocBinnedInsightsComponent::UnregisterMajorTabs()
 	{
 		FGlobalTabmanager::Get()->UnregisterNomadTabSpawner(ComponentPrivate::TabId);
+		FTabManager::UnregisterDefaultTabWindowSize(ComponentPrivate::TabId);
 	}
 
 	bool FMallocBinnedInsightsComponent::Tick(float DeltaTime)
@@ -96,7 +100,6 @@ namespace UE::Insights::MemoryProfiler::MallocBinned
 		return true;
 	}
 
-	static SDockTab::FOnTabClosedCallback OnClosedCallback;
 	TSharedRef<SDockTab> FMallocBinnedInsightsComponent::SpawnTab(const FSpawnTabArgs& Args)
 	{
 		const TSharedRef<SDockTab> DockTab = SNew(SDockTab)
@@ -104,12 +107,18 @@ namespace UE::Insights::MemoryProfiler::MallocBinned
 			.Clipping(EWidgetClipping::ClipToBounds)
 			.TabRole(ETabRole::NomadTab);
 
-		OnClosedCallback = SDockTab::FOnTabClosedCallback::CreateSPLambda(this,
-			[](TSharedRef<SDockTab>)
+		TSharedRef<SMallocBinnedInsights> InsightsView = SNew(SMallocBinnedInsights)
+			.MajorTab(DockTab)
+			.OwnerWindow(Args.GetOwnerWindow());
+		DockTab->SetContent(InsightsView);
+		DockTab->SetOnTabClosed(SDockTab::FOnTabClosedCallback::CreateSPLambda(InsightsView,
+			[WeakView = TWeakPtr<SMallocBinnedInsights>(InsightsView)](TSharedRef<SDockTab>)
 			{
-				UE_LOG(LogTemp, Warning, TEXT("Tab closed"))
-			});
-		DockTab->SetOnTabClosed(OnClosedCallback);
+				if (TSharedPtr<SMallocBinnedInsights> View = WeakView.Pin())
+				{
+					View->CloseDockTabs();
+				}
+			}));
 
 		return DockTab;
 	}
