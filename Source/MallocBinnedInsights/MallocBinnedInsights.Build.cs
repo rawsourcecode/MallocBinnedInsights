@@ -17,6 +17,7 @@ public class MallocBinnedInsights : ModuleRules
 		PrivateDependencyModuleNames.AddRange(
 			new string[]
 			{
+				"InputCore",
 				"Slate",
 				"SlateCore",
 				"TraceInsights",

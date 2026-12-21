@@ -18,6 +18,7 @@ namespace UE::Insights::MemoryProfiler::MallocBinned
 		uint64 UnusedPoolBins = 0;
 		uint64 UnusedThreadCacheBins = 0;
 		uint64 UnusedRecyclerBins = 0;
+		bool bHasSampleData = true;
 	};
 
 	struct FInsightsSampleModel
@@ -27,5 +28,21 @@ namespace UE::Insights::MemoryProfiler::MallocBinned
 		TArray<double> GlobalFootprintMiB;
 
 		static FInsightsSampleModel Create();
+	};
+
+	struct FProfileBin
+	{
+		uint32 Size = 0;
+		bool bDisableWhenAggressive = false;
+	};
+
+	struct FAllocatorProfile
+	{
+		FString Name;
+		TArray<FProfileBin> Bins;
+		uint32 MaxSmallPoolAlignment = 256;
+		uint32 ThreadCachePrefillLimit = 32;
+		bool bAggressive = false;
+		bool bReadOnly = false;
 	};
 }
