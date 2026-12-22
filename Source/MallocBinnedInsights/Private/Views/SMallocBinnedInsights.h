@@ -1,5 +1,8 @@
 #pragma once
 
+#include "Async/Future.h"
+#include "Models/MallocBinnedInsightsModel.h"
+#include "Trace/MallocBinnedTraceReplay.h"
 #include "Widgets/SCompoundWidget.h"
 
 class FSpawnTabArgs;
@@ -25,6 +28,7 @@ namespace UE::Insights::MemoryProfiler::MallocBinned
 
 		void Construct(const FArguments& Arguments);
 		void CloseDockTabs();
+		virtual void Tick(const FGeometry& AllottedGeometry, double InCurrentTime, float InDeltaTime) override;
 
 	private:
 		void AddNavigationButton(FToolBarBuilder& Toolbar, FName TabId, const FText& Label, FName Icon);
@@ -42,16 +46,31 @@ namespace UE::Insights::MemoryProfiler::MallocBinned
 		TSharedRef<SWidget> MakeOptimizer();
 		TSharedRef<SWidget> MakePlaceholder(const FText& Title, const FText& Description);
 		TSharedRef<SWidget> MakeBinCard(int32 Index);
+		TSharedRef<SWidget> MakeTraceSimulation();
+		FReply StartTraceReplay();
+		void RefreshTraceSimulation();
+		bool IsTraceReplayContextCurrent() const;
 
 		TSharedPtr<FInsightsViewModel> ViewModel;
 		TSharedPtr<FTabManager> TabManager;
 		TSharedPtr<SSampleTimeline> SelectedTimeline;
 		TSharedPtr<SBox> OverviewContent;
 		TSharedPtr<SBox> OptimizerContent;
+		TSharedPtr<SBox> TraceSimulationContent;
 		TSharedPtr<SScrollBox> OptimizerScroll;
 		TWeakPtr<SDockTab> MajorTab;
 		TWeakPtr<SDockTab> OverviewTab;
 		TWeakPtr<SWindow> OverviewWindow;
+		TFuture<FTraceReplayOutput> PendingReplay;
+		TOptional<FTraceReplayOutput> TraceReplayResult;
+		TWeakPtr<const TraceServices::IAnalysisSession> TraceSession;
+		TWeakPtr<FAllocatorProfile> TraceProfile;
+		FAllocatorProfile TraceProfileSnapshot;
+		FText TraceMemoryGiB = FText::FromString(TEXT("16"));
+		FText TraceReplayMessage;
+		uint32 TraceMemoryGiBAtStart = 0;
+		bool bHasTraceContext = false;
+		bool bTraceReplayStale = false;
 		bool bBinSettingsExpanded = true;
 		bool bOtherSettingsExpanded = true;
 	};

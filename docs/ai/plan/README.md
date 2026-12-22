@@ -1,8 +1,9 @@
 # Malloc Binned Insights: working design
 
-Status: working design. The initial Slate UI scaffold is in place and the
-first UI-independent UE 5.9.1 replay core is implemented; trace ingestion,
-engine-parity validation, and UI/MCP adapters remain open.
+Status: working design. The initial Slate UI scaffold, UI-independent UE 5.9.1
+replay core, and an active-trace adapter with a modeled Overview snapshot are
+implemented. Automated replay has completed on one allocation trace; engine
+parity and visual UI validation remain pending, and MCP integration remains open.
 
 ## Goal
 
@@ -36,9 +37,8 @@ Slate-independent analysis results.
   investigate and display a justified upper bound rather than claim an exact
   syscall count. A bound is available only when its assumptions are known.
 - **First implementation direction:** keep the model independent of Slate so
-  a later trace adapter, UI, or Unreal-based MCP host can share its API.
-  Until real inputs and validation are connected, label results as simulated
-  or estimated and keep the current UI's sample data distinct.
+  trace, UI, and eventual Unreal-based MCP adapters can share its API. Label
+  results as simulated or estimated and keep sample data distinct.
 - **Optimization direction:** compare global peak allocator footprint and
   show changes in average memory and backend calls alongside it. The precise
   memory series, comparison interval and acceptable tradeoffs remain open.
@@ -49,7 +49,14 @@ Slate-independent analysis results.
 ## What exists in this checkout
 
 - The plugin registers an Unreal Insights tab with a sample-data UI scaffold.
-  Its trace module's analysis callbacks are empty; it does not analyze traces.
+  An adapter queries the completed session's existing allocations provider,
+  reconstructs and orders system-memory alloc/free events, and displays a
+  modeled final snapshot in Overview. Heap and swap records are excluded;
+  startup completeness and the allocator/version/platform are not verified.
+  Other graphs and cards remain sample data. The adapter runs off the UI
+  thread, but an in-flight replay cannot currently be cancelled and may
+  continue after its result becomes stale. Automated replay has completed on
+  one allocation trace, but the resulting snapshot has not been visually validated.
 - `Source/MallocBinnedSimulation` contains the replay module and synthetic
   automation tests, with version-specific code under `Private/Simulation/5.9.1`.
   It computes bin assignment/accounting, first-pass local/shared cache

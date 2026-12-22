@@ -1,11 +1,14 @@
 #include "SMallocBinnedInsights.h"
 
 #include "Algo/MaxElement.h"
+#include "Async/Async.h"
 #include "Framework/Application/SlateApplication.h"
 #include "Framework/Commands/UIAction.h"
 #include "Framework/Docking/TabManager.h"
 #include "Framework/MultiBox/MultiBoxBuilder.h"
 #include "MallocBinnedInsightsStyle.h"
+#include "Insights/IUnrealInsightsModule.h"
+#include "Modules/ModuleManager.h"
 #include "ViewModels/MallocBinnedInsightsViewModel.h"
 #include "Rendering/DrawElements.h"
 #include "Styling/AppStyle.h"
@@ -75,6 +78,31 @@ namespace UE::Insights::MemoryProfiler::MallocBinned
 				Result = Result * 10 + Digit;
 			}
 			Value = Result;
+			return true;
+		}
+
+		TSharedPtr<const TraceServices::IAnalysisSession> GetCurrentSession()
+		{
+			const IUnrealInsightsModule* Insights = FModuleManager::GetModulePtr<IUnrealInsightsModule>(TEXT("TraceInsights"));
+			return Insights ? Insights->GetAnalysisSession() : nullptr;
+		}
+
+		bool HasSameProfileSettings(const FAllocatorProfile& Left, const FAllocatorProfile& Right)
+		{
+			if (Left.Name != Right.Name || Left.MaxSmallPoolAlignment != Right.MaxSmallPoolAlignment ||
+				Left.ThreadCachePrefillLimit != Right.ThreadCachePrefillLimit ||
+				Left.bAggressive != Right.bAggressive || Left.Bins.Num() != Right.Bins.Num())
+			{
+				return false;
+			}
+			for (int32 Index = 0; Index < Left.Bins.Num(); ++Index)
+			{
+				if (Left.Bins[Index].Size != Right.Bins[Index].Size ||
+					Left.Bins[Index].bDisableWhenAggressive != Right.Bins[Index].bDisableWhenAggressive)
+				{
+					return false;
+				}
+			}
 			return true;
 		}
 	}
@@ -337,6 +365,103 @@ namespace UE::Insights::MemoryProfiler::MallocBinned
 				DockLayout.ToSharedRef()
 			]
 		];
+	}
+
+	void SMallocBinnedInsights::Tick(const FGeometry& AllottedGeometry, double InCurrentTime, float InDeltaTime)
+	{
+		SCompoundWidget::Tick(AllottedGeometry, InCurrentTime, InDeltaTime);
+		bool bRefresh = false;
+		if (bHasTraceContext && !bTraceReplayStale && !IsTraceReplayContextCurrent())
+		{
+			bTraceReplayStale = true;
+			TraceReplayResult.Reset();
+			TraceReplayMessage = LOCTEXT("ReplayStale", "Trace, profile, or memory setting changed. Run the simulation again.");
+			bRefresh = true;
+		}
+		if (PendingReplay.IsValid() && PendingReplay.IsReady())
+		{
+			FTraceReplayOutput Output = PendingReplay.Consume();
+			if (!bTraceReplayStale)
+			{
+				if (Output.bSuccess)
+				{
+					TraceReplayMessage = FText::Format(LOCTEXT("ReplayComplete", "Simulation completed: {0} allocation records, {1} replay events, {2} excluded records, {3} provider placeholders with unknown allocations."),
+						FText::AsNumber(Output.AllocationRecords), FText::AsNumber(Output.EventCount),
+						FText::AsNumber(Output.ExcludedRecords), FText::AsNumber(Output.MissingAllocationRecords));
+					TraceReplayResult.Emplace(MoveTemp(Output));
+				}
+				else
+				{
+					TraceReplayMessage = Output.Error;
+				}
+			}
+			bRefresh = true;
+		}
+		if (bRefresh)
+		{
+			RefreshTraceSimulation();
+		}
+	}
+
+	bool SMallocBinnedInsights::IsTraceReplayContextCurrent() const
+	{
+		uint32 MemoryGiB = 0;
+		const TSharedPtr<FAllocatorProfile> Profile = ViewModel->GetProfile();
+		return TraceSession.Pin().IsValid() && TraceSession.Pin() == GetCurrentSession() &&
+			TraceProfile.Pin() == Profile && Profile.IsValid() &&
+			HasSameProfileSettings(*Profile, TraceProfileSnapshot) &&
+			ParseUnsignedSetting(TraceMemoryGiB, MemoryGiB) && MemoryGiB == TraceMemoryGiBAtStart;
+	}
+
+	FReply SMallocBinnedInsights::StartTraceReplay()
+	{
+		if (PendingReplay.IsValid())
+		{
+			return FReply::Handled();
+		}
+		uint32 MemoryGiB = 0;
+		if (!ParseUnsignedSetting(TraceMemoryGiB, MemoryGiB) || MemoryGiB == 0)
+		{
+			TraceReplayMessage = LOCTEXT("InvalidTargetMemory", "Enter a positive whole number of GiB.");
+			TraceReplayResult.Reset();
+			RefreshTraceSimulation();
+			return FReply::Handled();
+		}
+		const TSharedPtr<const TraceServices::IAnalysisSession> Session = GetCurrentSession();
+		if (!Session.IsValid())
+		{
+			TraceReplayMessage = LOCTEXT("NoActiveTrace", "Open a memory trace in Unreal Insights first.");
+			TraceReplayResult.Reset();
+			RefreshTraceSimulation();
+			return FReply::Handled();
+		}
+
+		const TSharedPtr<FAllocatorProfile> Profile = ViewModel->GetProfile();
+		auto Configuration = MakeTraceConfiguration(*Profile, MemoryGiB);
+
+		TraceSession = Session;
+		TraceProfile = Profile;
+		TraceProfileSnapshot = *Profile;
+		TraceMemoryGiBAtStart = MemoryGiB;
+		bHasTraceContext = true;
+		bTraceReplayStale = false;
+		TraceReplayResult.Reset();
+		TraceReplayMessage = LOCTEXT("ReplayRunning", "Reading allocation records and replaying on a background thread...");
+		PendingReplay = Async(EAsyncExecution::ThreadPool,
+			[SessionRef = Session.ToSharedRef(), Configuration = MoveTemp(Configuration)]() mutable
+			{
+				return ReplayTrace(SessionRef, MoveTemp(Configuration));
+			});
+		RefreshTraceSimulation();
+		return FReply::Handled();
+	}
+
+	void SMallocBinnedInsights::RefreshTraceSimulation()
+	{
+		if (TraceSimulationContent.IsValid())
+		{
+			TraceSimulationContent->SetContent(MakeTraceSimulation());
+		}
 	}
 
 	void SMallocBinnedInsights::CloseDockTabs()
@@ -617,6 +742,129 @@ namespace UE::Insights::MemoryProfiler::MallocBinned
 			];
 	}
 
+	TSharedRef<SWidget> SMallocBinnedInsights::MakeTraceSimulation()
+	{
+		const TSharedRef<SVerticalBox> Content = SNew(SVerticalBox);
+		Content->AddSlot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 6.0f)
+		[
+			SNew(STextBlock).Text(LOCTEXT("TraceSimulationTitle", "Trace replay: modeled final snapshot"))
+			.Font(FAppStyle::GetFontStyle("BoldFont"))
+		];
+		Content->AddSlot().AutoHeight()
+		[
+			SNew(STextBlock)
+			.Text(LOCTEXT("TraceAssumptions",
+				"Assumes UE 5.9.1 MallocBinned2 on Windows and the selected profile. "
+				"Only system-memory allocation records are replayed; heap and swap records are excluded. "
+				"Capture completeness, allocator configuration, and engine parity are not verified."))
+			.AutoWrapText(true)
+		];
+		Content->AddSlot().AutoHeight().Padding(0.0f, 8.0f)
+		[
+			SNew(SHorizontalBox)
+			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 6.0f, 0.0f)
+			[
+				SNew(STextBlock).Text(LOCTEXT("TargetMemoryLabel", "Target physical memory (GiB):"))
+			]
+			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 12.0f, 0.0f)
+			[
+				SNew(SBox).WidthOverride(80.0f)
+				[
+					SNew(SEditableTextBox)
+					.Text_Lambda([this]() { return TraceMemoryGiB; })
+					.OnTextCommitted_Lambda([this](const FText& Text, ETextCommit::Type) { TraceMemoryGiB = Text; })
+				]
+			]
+			+ SHorizontalBox::Slot().AutoWidth()
+			[
+				SNew(SButton)
+				.Text(LOCTEXT("RunTraceReplay", "Simulate active trace"))
+				.IsEnabled_Lambda([this]() { return !PendingReplay.IsValid(); })
+				.OnClicked(this, &SMallocBinnedInsights::StartTraceReplay)
+			]
+		];
+		Content->AddSlot().AutoHeight()
+		[
+			SNew(STextBlock)
+			.Text(TraceReplayMessage.IsEmpty()
+				? LOCTEXT("TraceReplayReady", "Open a completed memory trace, then run the simulation.")
+				: TraceReplayMessage)
+			.AutoWrapText(true)
+		];
+
+		if (TraceReplayResult.IsSet())
+		{
+			using namespace MallocBinnedSimulation::V5_9_1;
+			const FReplayResult& Result = TraceReplayResult->Result;
+			Content->AddSlot().AutoHeight().Padding(0.0f, 8.0f)
+			[
+				SNew(STextBlock)
+				.Text(FText::Format(LOCTEXT("TraceReplaySummary",
+					"Live requested: {0} | Live capacity: {1} | Modeled metadata: {2}\n"
+					"Small-pool requests: {3} | Large requests: {4} | Metadata requests: {5}\n"
+					"Large allocations: {6} live, {7} requested, {8} capacity"),
+					FText::AsMemory(Result.LiveRequestedBytes), FText::AsMemory(Result.LiveCapacityBytes),
+					FText::AsMemory(Result.Metadata.ModeledMetadataBytes), FText::AsNumber(Result.Backend.SmallPoolRequests),
+					FText::AsNumber(Result.Backend.LargeRequests), FText::AsNumber(Result.Backend.MetadataRequests),
+					FText::AsNumber(Result.LargeAllocations.LiveAllocations),
+					FText::AsMemory(Result.LargeAllocations.LiveRequestedBytes),
+					FText::AsMemory(Result.LargeAllocations.LiveBackendBytes)))
+				.AutoWrapText(true)
+			];
+			const int64 DiagnosticCount = Result.Diagnostics.Num();
+			const int64 VisibleDiagnostics = FMath::Min<int64>(DiagnosticCount, 8);
+			for (int64 Index = 0; Index < VisibleDiagnostics; ++Index)
+			{
+				const FDiagnostic& Diagnostic = Result.Diagnostics[Index];
+				Content->AddSlot().AutoHeight()
+				[
+					SNew(STextBlock)
+					.Text(FText::Format(LOCTEXT("TraceDiagnostic", "{0}: {1}"),
+						FText::FromString(Diagnostic.Code), FText::FromString(Diagnostic.Message)))
+					.AutoWrapText(true)
+				];
+			}
+			if (DiagnosticCount > VisibleDiagnostics)
+			{
+				Content->AddSlot().AutoHeight()
+				[
+					SNew(STextBlock)
+					.Text(FText::Format(LOCTEXT("TraceDiagnosticsOmitted", "{0} additional diagnostics are not shown."),
+						FText::AsNumber(DiagnosticCount - VisibleDiagnostics)))
+				];
+			}
+			const TSharedRef<SWrapBox> Cards = SNew(SWrapBox).UseAllottedSize(true);
+			for (const FBinMetrics& Bin : Result.Bins)
+			{
+				Cards->AddSlot()
+				[
+					SNew(SBox).WidthOverride(BinCardWidth).Padding(4.0f)
+					[
+						SNew(SBorder).BorderImage(FAppStyle::GetBrush("ToolPanel.GroupBorder")).Padding(6.0f)
+						[
+							SNew(STextBlock)
+							.Text(FText::Format(LOCTEXT("TraceBinCard",
+								"{0} B bin\nLive requested / total slot capacity: {1} / {2}\n"
+								"Live allocations: {3} | Pool pages: {4}\n"
+								"Unused slots: pool {5}, thread {6}, shared {7}"),
+								FText::AsNumber(Bin.BinSizeBytes), FText::AsMemory(Bin.LiveRequestedBytes),
+								FText::AsMemory(Bin.TotalPoolSlotCapacityBytes), FText::AsNumber(Bin.LiveAllocations),
+								FText::AsNumber(Bin.PoolPageCount), FText::AsNumber(Bin.PoolFreeSlots),
+								FText::AsNumber(Bin.ThreadCacheFreeSlots), FText::AsNumber(Bin.SharedRecyclerFreeSlots)))
+							.AutoWrapText(true)
+						]
+					]
+				];
+			}
+			Content->AddSlot().AutoHeight().Padding(0.0f, 8.0f)[Cards];
+		}
+
+		return SNew(SBorder)
+			.BorderImage(FAppStyle::GetBrush("ToolPanel.GroupBorder"))
+			.Padding(10.0f)
+			[Content];
+	}
+
 	TSharedRef<SWidget> SMallocBinnedInsights::MakeOverview()
 	{
 		TSharedRef<SWrapBox> Cards = SNew(SWrapBox).UseAllottedSize(true);
@@ -631,6 +879,16 @@ namespace UE::Insights::MemoryProfiler::MallocBinned
 			+ SScrollBox::Slot()
 			[
 				SNew(SVerticalBox)
+				+ SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 12.0f)
+				[
+					SAssignNew(TraceSimulationContent, SBox)[MakeTraceSimulation()]
+				]
+				+ SVerticalBox::Slot().AutoHeight().Padding(4.0f)
+				[
+					SNew(STextBlock)
+					.Text(LOCTEXT("SamplePrototypeNotice", "Illustrative prototype below: sample data, not trace replay results."))
+					.AutoWrapText(true)
+				]
 				+ SVerticalBox::Slot().AutoHeight()
 				[
 					SNew(SBorder).BorderImage(FAppStyle::GetBrush("ToolPanel.GroupBorder")).Padding(10.0f)

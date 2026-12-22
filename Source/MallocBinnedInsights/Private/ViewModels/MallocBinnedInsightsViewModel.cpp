@@ -169,6 +169,10 @@ namespace UE::Insights::MemoryProfiler::MallocBinned
 			Large.FootprintMiB.Reset();
 		}
 		Model.Bins.Add(MoveTemp(Large));
+		Model.Bins.StableSort([](const FBinSample& Left, const FBinSample& Right)
+		{
+			return Left.bHasSampleData && !Right.bHasSampleData;
+		});
 		SelectedBin = 0;
 	}
 
