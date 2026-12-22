@@ -1,7 +1,8 @@
 # Malloc Binned Insights: working design
 
-Status: working design. Decisions below reflect the conversation; other
-recommendations remain open. The initial Slate UI scaffold is underway.
+Status: working design. The initial Slate UI scaffold is in place and the
+first UI-independent UE 5.9.1 replay core is implemented; trace ingestion,
+engine-parity validation, and UI/MCP adapters remain open.
 
 ## Goal
 
@@ -23,23 +24,21 @@ Slate-independent analysis results.
   tooling. Replay its allocation workload; do not require a modified game
   allocator or a special trace for ordinary use. First verify exactly which
   fields and event ordering the chosen capture and APIs retain.
-- **Model:** investigate an instrumented, adapted copy of the actual MB2
-  allocator as the replay implementation. This is a separate model, not a
-  change to the upstream allocator. The owner accepts ongoing synchronization
-  with engine changes; record the source revision, modifications and
-  validation results. Verify the applicable 5.9.1 license and redistribution
-  conditions before copying or distributing engine code; do not assume that
-  every form of redistribution is permitted.
+- **Model:** use an independent transition model under a version-specific
+  folder in a Core-only Unreal module. The installed engine source is a behavioral
+  reference, not code to copy into this plugin. Keep the model revisioned and
+  record assumptions and validation results. A separately licensed local
+  reference build may provide comparison data without shipping engine source.
 - **Excluded initially:** Linux fork behavior. Explicitly identify traces or
   configurations where this exclusion affects replay rather than silently
   treating them as supported.
 - **OS calls:** for platform backends such as Linux's alignment handling,
   investigate and display a justified upper bound rather than claim an exact
   syscall count. A bound is available only when its assumptions are known.
-- **First implementation direction:** start by scaffolding the four-tab UI to
-  discover the simulation layer's needs. Make all four tabs navigable using
-  clearly labeled sample data and polish Overview first, not fabricated
-  measurements or apparently functional optimization.
+- **First implementation direction:** keep the model independent of Slate so
+  a later trace adapter, UI, or Unreal-based MCP host can share its API.
+  Until real inputs and validation are connected, label results as simulated
+  or estimated and keep the current UI's sample data distinct.
 - **Optimization direction:** compare global peak allocator footprint and
   show changes in average memory and backend calls alongside it. The precise
   memory series, comparison interval and acceptable tradeoffs remain open.
@@ -51,15 +50,23 @@ Slate-independent analysis results.
 
 - The plugin registers an Unreal Insights tab with a sample-data UI scaffold.
   Its trace module's analysis callbacks are empty; it does not analyze traces.
+- `Source/MallocBinnedSimulation` contains the replay module and synthetic
+  automation tests, with version-specific code under `Private/Simulation/5.9.1`.
+  It computes bin assignment/accounting, first-pass local/shared cache
+  state, pool-page capacity, abstract backend request sizes, and estimates
+  hash-bucket/pool-info metadata. Cache lifecycle events, thread-cache TLS
+  metadata, actual address placement, platform HAL behavior, and OS syscalls
+  are not modeled.
 - MB2's small-bin limit depends on build configuration: this checkout defines
   either 13,104 or 32,752 bytes. Its small-allocation path also checks
   alignment, and its page allocator varies with configuration. Do not treat
   the values in the sketches as universal constants.
-- Unreal's memory-trace API accepts allocation size, alignment, address,
-  allocation/free events, and reallocation-related events. Whether a particular
-  trace captures and exposes every field, the event order, threads, tags and
-  callstacks needed for replay remains to be verified against a real capture
-  and TraceServices' public APIs.
+- In the installed UE 5.9.1 source, memory-trace allocation events carry
+  address, size, and alignment; TraceServices associates events with thread
+  IDs and times and retains allocating/freeing thread IDs. Reallocations are
+  represented by paired free/allocate events. This supports a per-thread input
+  stream, but internal cache transfers, pool occupancy, and capture-start
+  completeness still need to be modeled or validated against a real trace.
 - This checkout contains `Engine/Source/Programs/UnrealInsightsMCP`, a separate
   monolithic program with existing memory tools. Its tool registry is populated
   in the program's private source; an external plugin registration mechanism
@@ -77,11 +84,10 @@ Slate-independent analysis results.
    any uncertainty. Reject unsupported replay or explicitly downgrade metrics;
    never silently invent missing inputs.
 3. **Allocator model:** run a deterministic, Slate-independent replay against
-   an explicit configuration. Investigate adapting MB2 itself behind a
-   simulated memory/backend boundary with instrumentation. MB2 owns its page, bin, cache and backend rules;
-   a shared interface exposes common queries and optional capabilities, not
-   assumptions about MB2 internals. Version the model alongside its source
-   engine revision. Future MB3/MB4 models are separate implementations.
+   an explicit configuration in the simulation module. Keep version-specific
+   MB2 page, bin, cache and backend rules separate from any future common query
+   interface. Version the model alongside its source engine revision; future
+   MB3/MB4 models are separate implementations.
 4. **Results and scenarios:** expose immutable summaries, time series, bin and
    cache breakdowns, assumptions, diagnostics, and evidence levels. Share
    these between UI and automation. Keep trace analysis and long-running
@@ -90,15 +96,11 @@ Slate-independent analysis results.
    MCP adapter consume the same application API. Slate widgets contain no
    replay or optimization logic.
 
-An adapted allocator is the preferred direction, but simply instantiating the
-unmodified allocator is not sufficient: MB2 in this checkout has
-singleton-like behavior and depends on platform memory, globals and actual
-thread-local state. The spike must establish isolation between scenarios,
-deterministic virtual threads and simulated addresses, safe backend
-substitution, and repeatable resets. If these cannot be achieved safely,
-discuss an independently implemented transition model before changing course.
-In either case, verify against the exact engine revision and do not modify the
-upstream allocator for normal use.
+The independent transition model avoids relying on the allocator's
+singleton-like state, platform memory, globals and actual thread-local state.
+Its scenario isolation, simulated addresses and results still need validation
+against the exact engine revision. Do not modify the upstream allocator for
+normal use.
 
 ### Replay is a prediction, not a recording
 
@@ -248,10 +250,11 @@ explicit user choice.
    changes. Produce a field-to-metric support matrix. Spike whether an adapted
    allocator can run deterministically with isolated simulated threads and
    backend memory.
-3. **MB2 baseline model:** implement only supported replay semantics and
-   accounting, with deterministic synthetic tests for bin and alignment
-   boundaries, alloc/free/realloc, threads, cache transfers and incomplete
-   traces. Model the selected engine revision and platform explicitly.
+3. **MB2 baseline model:** extend the initial UI-independent replay core only where
+   inputs support the behavior, with deterministic tests for bin/alignment
+   boundaries, alloc/free/realloc, threads, caches, system configuration, and
+   incomplete traces. Model the selected engine revision and platform
+   explicitly; do not present first-pass estimates as engine-validated.
 4. **Validation:** compare baseline predictions against independently observed
    allocator/page/cache statistics on small controlled workloads and real
    traces. Define tolerances per metric; where internals cannot be observed

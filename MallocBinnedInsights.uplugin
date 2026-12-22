@@ -17,6 +17,20 @@
 	"SupportedPrograms": [ "UnrealInsights" ],
 	"Modules": [
 		{
+			"Name": "MallocBinnedSimulation",
+			"Type": "EditorAndProgram",
+			"LoadingPhase": "Default",
+			"ProgramAllowList":
+			[
+				"UnrealInsights"
+			],
+			"PlatformAllowList":
+			[
+				"Win64",
+				"Mac"
+			]
+		},
+		{
 			"Name": "MallocBinnedInsights",
 			"Type": "EditorAndProgram",
 			"LoadingPhase": "Default",

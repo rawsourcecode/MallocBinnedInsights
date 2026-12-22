@@ -1,0 +1,1011 @@
+#include "MallocBinnedSimulation/Simulation.h"
+
+#include "Containers/Map.h"
+#include "Containers/Set.h"
+#include "Math/UnrealMathUtility.h"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
+namespace MallocBinnedSimulation::V5_9_1
+{
+	namespace
+	{
+		constexpr uint32 MinimumBinAlignment = 8;
+		constexpr uint32 MaximumDefaultRecyclerBundles = 8;
+
+		bool IsPowerOfTwo(uint64 Value)
+		{
+			return Value != 0 && FMath::IsPowerOfTwo(Value);
+		}
+
+		bool RoundUpPowerOfTwo(uint64 Value, uint64& Result)
+		{
+			if (Value == 0)
+			{
+				Result = 0;
+				return true;
+			}
+			if (Value > (uint64(1) << 63))
+			{
+				return false;
+			}
+			Result = FMath::RoundUpToPowerOfTwo64(Value);
+			return true;
+		}
+
+		bool AlignUp(uint64 Value, uint64 Alignment, uint64& Result)
+		{
+			// AlignArbitrary can overflow its intermediate sum even when the result fits.
+			if (Alignment == 0)
+			{
+				return false;
+			}
+			const uint64 Remainder = Value % Alignment;
+			const uint64 Extra = Remainder == 0 ? 0 : Alignment - Remainder;
+			if (Value > MAX_uint64 - Extra)
+			{
+				return false;
+			}
+			Result = Value + Extra;
+			return true;
+		}
+
+		bool IsValidAlignment(uint32 Alignment)
+		{
+			return IsPowerOfTwo(Alignment);
+		}
+
+		uint64 BundleCapacity(const FConfiguration& Config, uint32 BinSize)
+		{
+			const uint64 BySize = Config.CacheBundleSizeBytes / BinSize;
+			return std::max<uint64>(1, std::min<uint64>(Config.CacheBundleCount, BySize));
+		}
+
+		struct FSlot
+		{
+			int32 PageIndex = 0;
+		};
+
+		struct FPoolPage
+		{
+			uint64 TakenSlots = 0;
+			uint64 BackendBytes = 0;
+			bool bActive = true;
+			TArray<int32> FreeSlots;
+		};
+
+		struct FThreadBinCache
+		{
+			TArray<int32> Partial;
+			TArray<int32> Full;
+		};
+
+		struct FAllocationState
+		{
+			bool bLarge = false;
+			int32 BinIndex = 0;
+			int32 SlotIndex = 0;
+			uint64 RequestedBytes = 0;
+			uint64 CapacityBytes = 0;
+			uint64 BackendBytes = 0;
+		};
+
+		struct FBinState
+		{
+			FBinDefinition Definition;
+			uint64 LiveAllocations = 0;
+			uint64 TotalAllocations = 0;
+			uint64 LiveRequestedBytes = 0;
+			uint64 LiveCapacityBytes = 0;
+			TArray<int32> Pages;
+			TArray<TArray<int32>> SharedBundles;
+		};
+
+		class FSimulator
+		{
+		public:
+			FSimulator(const FConfiguration& InConfig, const FReplayInput& InInput)
+				: Config(InConfig)
+				, Input(InInput)
+			{
+				Result.bComplete = Input.bCompleteFromAllocatorStartup;
+				if (!Result.bComplete)
+				{
+					AddDiagnostic(FDiagnostic::ESeverity::Warning, TEXT("partial_trace"),
+						TEXT("The input does not confirm allocator-startup coverage; live totals may omit allocations that predate the trace."));
+				}
+				AddDiagnostic(FDiagnostic::ESeverity::Info, TEXT("os_operations_abstracted"),
+					TEXT("Backend request sizes are modeled; platform HAL behavior and kernel/OS calls are not simulated."));
+				AddDiagnostic(FDiagnostic::ESeverity::Info, TEXT("synthetic_metadata_addresses"),
+					TEXT("Metadata estimates use deterministic synthetic address placement and may differ from actual process addresses."));
+				AddDiagnostic(FDiagnostic::ESeverity::Info, TEXT("cache_lifecycle_assumptions"),
+					TEXT("Cache transfers are replayed from allocation/free thread IDs; allocator trims, thread exits, and concurrent cache flushes are not inferred."));
+				AddDiagnostic(FDiagnostic::ESeverity::Warning, TEXT("metadata_scope"),
+					TEXT("Metadata totals cover the hash table, collision-bucket chunks, and pool-info arrays; thread-cache TLS metadata and platform allocator overhead are not modeled."));
+				Result.Metadata.UnmodeledComponents = {
+					TEXT("per-thread cache TLS metadata"),
+					TEXT("platform metadata allocator overhead")
+				};
+			}
+
+			FReplayResult Run()
+			{
+				if (!Initialize())
+				{
+					return MoveTemp(Result);
+				}
+
+				uint64 PreviousSequence = 0;
+				bool bFirstEvent = true;
+				for (const FSimulationEvent& TraceEvent : Input.Events)
+				{
+					if (!bFirstEvent && TraceEvent.Sequence <= PreviousSequence)
+					{
+						Fail(TEXT("event_order"), TEXT("Event sequence values must be strictly increasing."));
+						return MoveTemp(Result);
+					}
+					bFirstEvent = false;
+					PreviousSequence = TraceEvent.Sequence;
+
+					if (!std::isfinite(TraceEvent.TimeSeconds) || TraceEvent.TimeSeconds < 0.0)
+					{
+						Fail(TEXT("invalid_timestamp"), TEXT("Each event must have a finite, non-negative timestamp."));
+						return MoveTemp(Result);
+					}
+
+					if (TraceEvent.Kind == ESimulationEventKind::Allocate)
+					{
+						if (!ProcessAllocation(TraceEvent))
+						{
+							return MoveTemp(Result);
+						}
+					}
+					else if (TraceEvent.Kind == ESimulationEventKind::Free)
+					{
+						if (!ProcessFree(TraceEvent))
+						{
+							return MoveTemp(Result);
+						}
+					}
+					else
+					{
+						Fail(TEXT("invalid_event_kind"), TEXT("The event kind is not supported."));
+						return MoveTemp(Result);
+					}
+				}
+
+				if (!BuildSummaries())
+				{
+					return MoveTemp(Result);
+				}
+				Result.bValid = true;
+				return MoveTemp(Result);
+			}
+
+		private:
+			bool Initialize()
+			{
+				if (Config.Bins.IsEmpty())
+				{
+					return Fail(TEXT("missing_bins"), TEXT("At least one bin definition is required."));
+				}
+				if (Config.Environment.Platform.IsEmpty())
+				{
+					return Fail(TEXT("missing_platform"), TEXT("A target platform must be specified in the system environment."));
+				}
+				if (Config.Environment.TotalPhysicalMemoryBytes == 0)
+				{
+					return Fail(TEXT("missing_physical_memory"), TEXT("Total physical memory must be provided explicitly."));
+				}
+				if (Config.Environment.AddressSpaceLimit <= Config.Environment.AddressSpaceStart)
+				{
+					return Fail(TEXT("invalid_address_range"), TEXT("The address-space limit must be greater than its start."));
+				}
+				if (Config.Environment.OsPageSizeBytes == 0 ||
+					!IsPowerOfTwo(Config.Environment.OsPageSizeBytes) ||
+					Config.Environment.BinnedPageSizeBytes == 0 ||
+					!IsPowerOfTwo(Config.Environment.BinnedPageSizeBytes) ||
+					Config.Environment.BinnedPageSizeBytes < 65536 ||
+					Config.Environment.BinnedAllocationGranularityBytes == 0 ||
+					Config.Environment.OsAllocationGranularityBytes == 0)
+				{
+					return Fail(TEXT("invalid_page_geometry"), TEXT("OS page size must be a power of two, the binned page size must be a power of two and at least 64 KiB, and allocation granularities must be non-zero."));
+				}
+				if (Config.Environment.PointerSizeBytes != 4 && Config.Environment.PointerSizeBytes != 8)
+				{
+					return Fail(TEXT("invalid_pointer_size"), TEXT("Pointer size must be 4 or 8 bytes."));
+				}
+				if (!IsPowerOfTwo(Config.StandardAlignmentBytes) ||
+					Config.StandardAlignmentBytes < MinimumBinAlignment ||
+					!IsPowerOfTwo(Config.MaximumSmallPoolAlignmentBytes) ||
+					Config.MaximumSmallPoolAlignmentBytes < Config.StandardAlignmentBytes ||
+					Config.MaximumSmallPoolAlignmentBytes > Config.Environment.BinnedPageSizeBytes)
+				{
+					return Fail(TEXT("invalid_alignment_configuration"), TEXT("Standard and maximum small-pool alignments must be valid powers of two."));
+				}
+				if (Config.PoolHeaderSizeBytes == 0 ||
+					Config.CacheBundleCount == 0 ||
+					Config.CacheBundleCount > std::numeric_limits<uint8>::max() ||
+					Config.CacheBundleSizeBytes == 0)
+				{
+					return Fail(TEXT("invalid_allocator_limits"), TEXT("Pool-header size and cache bundle limits are invalid."));
+				}
+				if (Config.ThreadCachePrefillLimit > static_cast<uint32>(std::numeric_limits<int32>::max()))
+				{
+					return Fail(TEXT("invalid_prefill_limit"), TEXT("Thread-cache prefill must fit in a signed 32-bit engine setting."));
+				}
+
+				uint32 PreviousBinSize = 0;
+				for (const FBinDefinition& Bin : Config.Bins)
+				{
+					if (Bin.SizeBytes < 16 || Bin.SizeBytes % MinimumBinAlignment != 0 ||
+						Bin.SizeBytes <= PreviousBinSize)
+					{
+						return Fail(TEXT("invalid_bin_table"), TEXT("Bin sizes must be strictly increasing multiples of 8 bytes and at least 16 bytes."));
+					}
+					PreviousBinSize = Bin.SizeBytes;
+					if (!Config.bAggressiveMemorySaving || !Bin.bDisabledWhenAggressive)
+					{
+						if (Bin.SizeBytes > Config.Environment.BinnedPageSizeBytes)
+						{
+							return Fail(TEXT("bin_exceeds_page"), TEXT("Every active small bin must fit within the configured binned page."));
+						}
+						FBinState State;
+						State.Definition = Bin;
+						Bins.Add(MoveTemp(State));
+					}
+				}
+				if (Bins.IsEmpty())
+				{
+					return Fail(TEXT("no_active_bins"), TEXT("The selected configuration has no active small bins."));
+				}
+				if (Config.SharedRecyclerBundlesPerBin > MaximumDefaultRecyclerBundles)
+				{
+					return Fail(TEXT("recycler_limit_exceeded"), TEXT("UE 5.9.1 limits the shared recycler to at most 8 bundles per bin."));
+				}
+
+				Result.Bins.Reserve(Bins.Num());
+				if (!InitializeMetadataGeometry())
+				{
+					return false;
+				}
+				return true;
+			}
+
+			bool InitializeMetadataGeometry()
+			{
+				const uint64 PointerBytes = Config.Environment.PointerSizeBytes;
+				PoolInfoRecordBytes = 8 + 3 * PointerBytes;
+				HashBucketRecordBytes = 4 * PointerBytes;
+				NumPoolsPerAddressPage = Config.Environment.BinnedPageSizeBytes / PoolInfoRecordBytes;
+				if (NumPoolsPerAddressPage == 0)
+				{
+					return Fail(TEXT("invalid_pool_info_geometry"), TEXT("The binned page is too small for a pool-info array."));
+				}
+
+				const uint32 PageShift = FMath::CeilLogTwo(Config.Environment.BinnedPageSizeBytes);
+				const uint32 PoolsShift = static_cast<uint32>(FMath::CeilLogTwo64(NumPoolsPerAddressPage));
+				const uint32 HashKeyShift = PageShift + PoolsShift;
+				if (HashKeyShift >= 63)
+				{
+					return Fail(TEXT("invalid_hash_geometry"), TEXT("Configured page geometry produces an unsupported hash key."));
+				}
+				MetadataHashKeyShift = HashKeyShift;
+
+				const uint64 AddressSpan =
+					Config.Environment.AddressSpaceLimit - Config.Environment.AddressSpaceStart;
+				uint64 RoundedAddressSpan = 0;
+				if (!RoundUpPowerOfTwo(AddressSpan, RoundedAddressSpan))
+				{
+					return Fail(TEXT("address_span_overflow"), TEXT("The configured address range is too large to model."));
+				}
+				MaxHashBuckets = RoundedAddressSpan >> HashKeyShift;
+				if (MaxHashBuckets == 0)
+				{
+					return Fail(TEXT("address_range_too_small"), TEXT("The configured address range cannot contain one allocator hash bucket."));
+				}
+
+				uint64 RawHashBytes = 0;
+				if (!Multiply(MaxHashBuckets, HashBucketRecordBytes, RawHashBytes) ||
+					!AlignUp(RawHashBytes, Config.Environment.BinnedAllocationGranularityBytes, Result.Metadata.InitialHashTableBytes))
+				{
+					return Fail(TEXT("hash_table_size_overflow"), TEXT("The initial hash-table size overflows the supported byte range."));
+				}
+				Result.Backend.MetadataRequests = 1;
+				Result.Backend.MetadataRequestedBytes = Result.Metadata.InitialHashTableBytes;
+				if (!Multiply(NumPoolsPerAddressPage, PoolInfoRecordBytes, PoolInfoArraySizeBytes))
+				{
+					return Fail(TEXT("pool_info_size_overflow"), TEXT("Pool-info array size overflows the supported byte range."));
+				}
+				NextSyntheticAddress = Config.Environment.AddressSpaceStart;
+				AddressSpanBytes = AddressSpan;
+				return true;
+			}
+
+			bool ProcessAllocation(const FSimulationEvent& TraceEvent)
+			{
+				if (TraceEvent.Address == 0)
+				{
+					return Fail(TEXT("null_allocation_address"), TEXT("Allocation events must have a non-null address."));
+				}
+				if (!IsValidAlignment(TraceEvent.AlignmentBytes))
+				{
+					return Fail(TEXT("invalid_event_alignment"), TEXT("Allocation alignment must be a non-zero power of two."));
+				}
+				if (TraceEvent.AlignmentBytes > Config.Environment.BinnedPageSizeBytes)
+				{
+					return Fail(TEXT("alignment_exceeds_page"), TEXT("UE 5.9.1 does not support allocation alignment greater than the configured binned page size."));
+				}
+				if (Allocations.Contains(TraceEvent.Address))
+				{
+					return Fail(TEXT("duplicate_live_address"), TEXT("An allocation address was reused before its previous allocation was freed."));
+				}
+				if (Allocations.Num() == MAX_int32)
+				{
+					return Fail(TEXT("allocation_limit"), TEXT("The replay exceeds the allocation container's element limit."));
+				}
+
+				int32 BinIndex = 0;
+				if (FindBin(TraceEvent.SizeBytes, TraceEvent.AlignmentBytes, BinIndex))
+				{
+					return AllocateSmall(TraceEvent, BinIndex);
+				}
+				return AllocateLarge(TraceEvent);
+			}
+
+			bool FindBin(uint64 SizeBytes, uint32 AlignmentBytes, int32& BinIndex) const
+			{
+				const uint64 MaxSmallSize = Bins.Last().Definition.SizeBytes;
+				if (SizeBytes <= MaxSmallSize && AlignmentBytes <= Config.StandardAlignmentBytes)
+				{
+					for (int32 Index = 0; Index < Bins.Num(); ++Index)
+					{
+						if (Bins[Index].Definition.SizeBytes >= SizeBytes)
+						{
+							BinIndex = Index;
+							return true;
+						}
+					}
+					return false;
+				}
+
+				const uint32 EffectiveAlignment = std::max(AlignmentBytes, Config.StandardAlignmentBytes);
+				uint64 AlignedSize = 0;
+				if (!AlignUp(std::max<uint64>(SizeBytes, 1), EffectiveAlignment, AlignedSize) ||
+					AlignedSize > MaxSmallSize ||
+					EffectiveAlignment > Config.MaximumSmallPoolAlignmentBytes)
+				{
+					return false;
+				}
+				for (int32 Index = 0; Index < Bins.Num(); ++Index)
+				{
+					const uint32 Candidate = Bins[Index].Definition.SizeBytes;
+					if (Candidate >= AlignedSize && Candidate % EffectiveAlignment == 0)
+					{
+						BinIndex = Index;
+						return true;
+					}
+				}
+				return false;
+			}
+
+			bool AllocateSmall(const FSimulationEvent& TraceEvent, int32 BinIndex)
+			{
+				FBinState& Bin = Bins[BinIndex];
+				int32 SlotIndex = 0;
+				const bool bUsedCache =
+					Config.bThreadCachesEnabled && TakeCachedSlot(TraceEvent.ThreadId, BinIndex, SlotIndex);
+				if (!bUsedCache)
+				{
+					int32 PageIndex = 0;
+					if (!TakePoolSlot(BinIndex, SlotIndex, PageIndex))
+					{
+						if (!CreatePoolPage(BinIndex, PageIndex) ||
+							!TakePoolSlotFromPage(PageIndex, SlotIndex))
+						{
+							return false;
+						}
+					}
+					if (Config.bThreadCachesEnabled && Config.ThreadCachePrefillLimit > 0)
+					{
+						if (!PrefillThreadCache(TraceEvent.ThreadId, BinIndex, SlotIndex))
+						{
+							return false;
+						}
+					}
+				}
+
+				const uint64 BinSize = Bin.Definition.SizeBytes;
+				if (!Add(Bin.LiveAllocations, 1) ||
+					!Add(Bin.TotalAllocations, 1) ||
+					!Add(Bin.LiveRequestedBytes, TraceEvent.SizeBytes) ||
+					!Add(Bin.LiveCapacityBytes, BinSize) ||
+					!Add(Result.LiveAllocations, 1) ||
+					!Add(Result.LiveRequestedBytes, TraceEvent.SizeBytes) ||
+					!Add(Result.LiveCapacityBytes, BinSize))
+				{
+					return Fail(TEXT("metric_overflow"), TEXT("Allocation totals exceed the supported numeric range."));
+				}
+
+				Allocations.Add(TraceEvent.Address, FAllocationState{
+					false, BinIndex, SlotIndex, TraceEvent.SizeBytes, BinSize, 0
+				});
+				Result.PeakLiveRequestedBytes =
+					std::max(Result.PeakLiveRequestedBytes, Result.LiveRequestedBytes);
+				return true;
+			}
+
+			bool AllocateLarge(const FSimulationEvent& TraceEvent)
+			{
+				const uint32 Alignment = std::max(TraceEvent.AlignmentBytes, Config.StandardAlignmentBytes);
+				uint64 AlignedSize = 0;
+				uint64 BackendBytes = 0;
+				if (!AlignUp(std::max<uint64>(TraceEvent.SizeBytes, 1), Alignment, AlignedSize) ||
+					!AlignUp(AlignedSize, Config.Environment.BinnedAllocationGranularityBytes, BackendBytes))
+				{
+					return Fail(TEXT("large_allocation_size_overflow"), TEXT("Large allocation size overflows the supported byte range."));
+				}
+
+				uint64 SyntheticAddress = 0;
+				if (!ReserveSyntheticAddress(BackendBytes, SyntheticAddress))
+				{
+					return false;
+				}
+				RecordMetadataAddress(SyntheticAddress);
+
+				if (!Add(Result.LargeAllocations.LiveAllocations, 1) ||
+					!Add(Result.LargeAllocations.TotalAllocations, 1) ||
+					!Add(Result.LargeAllocations.LiveRequestedBytes, TraceEvent.SizeBytes) ||
+					!Add(Result.LargeAllocations.LiveBackendBytes, BackendBytes) ||
+					!Add(Result.Backend.LargeRequests, 1) ||
+					!Add(Result.Backend.LargeRequestedBytes, BackendBytes) ||
+					!Add(Result.LiveAllocations, 1) ||
+					!Add(Result.LiveRequestedBytes, TraceEvent.SizeBytes) ||
+					!Add(Result.LiveCapacityBytes, BackendBytes))
+				{
+					return Fail(TEXT("metric_overflow"), TEXT("Large-allocation totals exceed the supported numeric range."));
+				}
+
+				Allocations.Add(TraceEvent.Address, FAllocationState{
+					true, 0, 0, TraceEvent.SizeBytes, BackendBytes, BackendBytes
+				});
+				Result.PeakLiveRequestedBytes =
+					std::max(Result.PeakLiveRequestedBytes, Result.LiveRequestedBytes);
+				return true;
+			}
+
+			bool ProcessFree(const FSimulationEvent& TraceEvent)
+			{
+				const FAllocationState* AllocationPtr = Allocations.Find(TraceEvent.Address);
+				if (!AllocationPtr)
+				{
+					if (!Result.bComplete)
+					{
+						AddDiagnostic(FDiagnostic::ESeverity::Warning, TEXT("unmatched_free"),
+							FString::Printf(TEXT("Free at sequence %llu has no matching allocation in the captured interval; its allocator placement is unknown."),
+								static_cast<unsigned long long>(TraceEvent.Sequence)));
+						return true;
+					}
+					return Fail(TEXT("unmatched_free"), TEXT("A complete-from-startup stream contains a free without a matching allocation."));
+				}
+
+				const FAllocationState Allocation = *AllocationPtr;
+				if (Allocation.bLarge)
+				{
+					if (Result.LargeAllocations.LiveAllocations == 0 ||
+						Result.LargeAllocations.LiveRequestedBytes < Allocation.RequestedBytes ||
+						Result.LargeAllocations.LiveBackendBytes < Allocation.BackendBytes ||
+						Result.LiveCapacityBytes < Allocation.BackendBytes ||
+						Result.LiveAllocations == 0 ||
+						Result.LiveRequestedBytes < Allocation.RequestedBytes)
+					{
+						return Fail(TEXT("large_free_invariant"), TEXT("Large-allocation accounting would underflow on free."));
+					}
+					Result.LargeAllocations.LiveAllocations--;
+					Result.LargeAllocations.LiveRequestedBytes -= Allocation.RequestedBytes;
+					Result.LargeAllocations.LiveBackendBytes -= Allocation.BackendBytes;
+					Result.LiveCapacityBytes -= Allocation.BackendBytes;
+					if (!Add(Result.Backend.LargeReleases, 1) ||
+						!Add(Result.Backend.LargeReleasedBytes, Allocation.BackendBytes))
+					{
+						return Fail(TEXT("metric_overflow"), TEXT("Large backend-release totals exceed the supported range."));
+					}
+				}
+				else
+				{
+					FBinState& Bin = Bins[Allocation.BinIndex];
+					if (Bin.LiveAllocations == 0 ||
+						Bin.LiveRequestedBytes < Allocation.RequestedBytes ||
+						Bin.LiveCapacityBytes < Allocation.CapacityBytes ||
+						Result.LiveCapacityBytes < Allocation.CapacityBytes ||
+						Result.LiveAllocations == 0 ||
+						Result.LiveRequestedBytes < Allocation.RequestedBytes)
+					{
+						return Fail(TEXT("small_free_invariant"), TEXT("Small-allocation accounting would underflow on free."));
+					}
+					Bin.LiveAllocations--;
+					Bin.LiveRequestedBytes -= Allocation.RequestedBytes;
+					Bin.LiveCapacityBytes -= Allocation.CapacityBytes;
+					Result.LiveCapacityBytes -= Allocation.CapacityBytes;
+					if (Config.bThreadCachesEnabled)
+					{
+						if (!FreeToThreadCache(TraceEvent.ThreadId, Allocation.BinIndex, Allocation.SlotIndex))
+						{
+							return false;
+						}
+					}
+					else
+					{
+						if (!ReturnSlotsToPool({ Allocation.SlotIndex }))
+						{
+							return false;
+						}
+					}
+				}
+
+				Result.LiveAllocations--;
+				Result.LiveRequestedBytes -= Allocation.RequestedBytes;
+				Allocations.Remove(TraceEvent.Address);
+				return true;
+			}
+
+			bool TakeCachedSlot(uint32 ThreadId, int32 BinIndex, int32& SlotIndex)
+			{
+				FThreadBinCache& Cache = GetThreadBinCache(ThreadId, BinIndex);
+				if (Cache.Partial.IsEmpty())
+				{
+					if (!Cache.Full.IsEmpty())
+					{
+						Cache.Partial = MoveTemp(Cache.Full);
+						Cache.Full.Reset();
+					}
+					else if (!Bins[BinIndex].SharedBundles.IsEmpty())
+					{
+						Cache.Partial = MoveTemp(Bins[BinIndex].SharedBundles.Last());
+						Bins[BinIndex].SharedBundles.Pop(EAllowShrinking::No);
+					}
+				}
+				if (Cache.Partial.IsEmpty())
+				{
+					return false;
+				}
+				SlotIndex = Cache.Partial.Last();
+				Cache.Partial.Pop(EAllowShrinking::No);
+				return true;
+			}
+
+			bool PrefillThreadCache(
+				uint32 ThreadId,
+				int32 BinIndex,
+				int32& CurrentSlot)
+			{
+				const int32 PageIndex = Slots[CurrentSlot].PageIndex;
+				for (uint32 Count = 0; Count < Config.ThreadCachePrefillLimit; ++Count)
+				{
+					if (Pages[PageIndex].FreeSlots.IsEmpty())
+					{
+						break;
+					}
+					if (!PushPartial(ThreadId, BinIndex, CurrentSlot))
+					{
+						break;
+					}
+					if (!TakePoolSlotFromPage(PageIndex, CurrentSlot))
+					{
+						return Fail(TEXT("pool_prefill_invariant"), TEXT("A pool page reported free slots but could not provide one."));
+					}
+				}
+				return true;
+			}
+
+			bool PushPartial(uint32 ThreadId, int32 BinIndex, int32 SlotIndex)
+			{
+				FThreadBinCache& Cache = GetThreadBinCache(ThreadId, BinIndex);
+				const uint64 Capacity = BundleCapacity(Config, Bins[BinIndex].Definition.SizeBytes);
+				if (static_cast<uint64>(Cache.Partial.Num()) >= Capacity)
+				{
+					if (!Cache.Full.IsEmpty())
+					{
+						return false;
+					}
+					Cache.Full = MoveTemp(Cache.Partial);
+					Cache.Partial.Reset();
+				}
+				Cache.Partial.Add(SlotIndex);
+				return true;
+			}
+
+			bool FreeToThreadCache(uint32 ThreadId, int32 BinIndex, int32 SlotIndex)
+			{
+				FThreadBinCache& Cache = GetThreadBinCache(ThreadId, BinIndex);
+				if (!Cache.Full.IsEmpty())
+				{
+					FBinState& Bin = Bins[BinIndex];
+					if (static_cast<uint32>(Bin.SharedBundles.Num()) < Config.SharedRecyclerBundlesPerBin)
+					{
+						Bin.SharedBundles.Add(MoveTemp(Cache.Full));
+						Cache.Full.Reset();
+					}
+					else
+					{
+						if (!ReturnSlotsToPool(Cache.Full))
+						{
+							return false;
+						}
+						Cache.Full.Reset();
+					}
+				}
+				if (!PushPartial(ThreadId, BinIndex, SlotIndex))
+				{
+					if (!ReturnSlotsToPool({ SlotIndex }))
+					{
+						return false;
+					}
+					AddDiagnostic(FDiagnostic::ESeverity::Warning, TEXT("cache_push_fallback"),
+						TEXT("A full local cache could not accept a freed slot; the slot was returned to its pool."));
+				}
+				return true;
+			}
+
+			bool TakePoolSlot(int32 BinIndex, int32& SlotIndex, int32& PageIndex)
+			{
+				for (int32 CandidatePage : Bins[BinIndex].Pages)
+				{
+					if (Pages[CandidatePage].bActive && !Pages[CandidatePage].FreeSlots.IsEmpty())
+					{
+						PageIndex = CandidatePage;
+						return TakePoolSlotFromPage(PageIndex, SlotIndex);
+					}
+				}
+				return false;
+			}
+
+			bool TakePoolSlotFromPage(int32 PageIndex, int32& SlotIndex)
+			{
+				FPoolPage& Page = Pages[PageIndex];
+				if (!Page.bActive || Page.FreeSlots.IsEmpty())
+				{
+					return false;
+				}
+				SlotIndex = Page.FreeSlots.Last();
+				Page.FreeSlots.Pop(EAllowShrinking::No);
+				++Page.TakenSlots;
+				return true;
+			}
+
+			bool CreatePoolPage(int32 BinIndex, int32& PageIndex)
+			{
+				const uint32 BinSize = Bins[BinIndex].Definition.SizeBytes;
+				uint64 SlotCount = Config.Environment.BinnedPageSizeBytes / BinSize;
+				if (SlotCount * BinSize + Config.PoolHeaderSizeBytes > Config.Environment.BinnedPageSizeBytes)
+				{
+					--SlotCount;
+				}
+				if (SlotCount == 0)
+				{
+					return Fail(TEXT("invalid_pool_capacity"), TEXT("The configured bin and page geometry produces an invalid pool capacity."));
+				}
+				if (SlotCount > static_cast<uint64>(MAX_int32 - Slots.Num()) ||
+					Pages.Num() == MAX_int32 || Bins[BinIndex].Pages.Num() == MAX_int32)
+				{
+					return Fail(TEXT("pool_container_limit"), TEXT("The configured pool exceeds the simulation container limits."));
+				}
+
+				uint64 SyntheticAddress = 0;
+				if (!ReserveSyntheticAddress(Config.Environment.BinnedPageSizeBytes, SyntheticAddress))
+				{
+					return false;
+				}
+				RecordMetadataAddress(SyntheticAddress);
+
+				FPoolPage Page;
+				Page.BackendBytes = Config.Environment.BinnedPageSizeBytes;
+				Page.FreeSlots.Reserve(static_cast<int32>(SlotCount));
+				PageIndex = Pages.Num();
+				for (uint64 Index = 0; Index < SlotCount; ++Index)
+				{
+					Page.FreeSlots.Add(Slots.Num());
+					Slots.Add(FSlot{ PageIndex });
+				}
+				Pages.Add(MoveTemp(Page));
+				Bins[BinIndex].Pages.Add(PageIndex);
+				if (!Add(Result.Backend.SmallPoolRequests, 1) ||
+					!Add(Result.Backend.SmallPoolRequestedBytes, Config.Environment.BinnedPageSizeBytes))
+				{
+					return Fail(TEXT("metric_overflow"), TEXT("Small-pool backend-request totals exceed the supported range."));
+				}
+				return true;
+			}
+
+			bool ReturnSlotsToPool(const TArray<int32>& SlotIndices)
+			{
+				TMap<int32, TArray<int32>> ByPage;
+				for (int32 SlotIndex : SlotIndices)
+				{
+					ByPage.FindOrAdd(Slots[SlotIndex].PageIndex).Add(SlotIndex);
+				}
+				for (const auto& PageSlots : ByPage)
+				{
+					FPoolPage& Page = Pages[PageSlots.Key];
+					if (!Page.bActive || static_cast<uint64>(PageSlots.Value.Num()) > Page.TakenSlots)
+					{
+						AddDiagnostic(FDiagnostic::ESeverity::Error, TEXT("pool_return_invariant"),
+							TEXT("A cache returned more slots than its active pool owns."));
+						Result.bValid = false;
+						return false;
+					}
+					Page.TakenSlots -= PageSlots.Value.Num();
+					Page.FreeSlots.Append(PageSlots.Value);
+					if (Page.TakenSlots == 0)
+					{
+						Page.bActive = false;
+						Page.FreeSlots.Reset();
+						if (!Add(Result.Backend.SmallPoolReleases, 1) ||
+							!Add(Result.Backend.SmallPoolReleasedBytes, Page.BackendBytes))
+						{
+							return Fail(TEXT("metric_overflow"), TEXT("Small-pool backend-release totals exceed the supported range."));
+						}
+					}
+				}
+				return true;
+			}
+
+			FThreadBinCache& GetThreadBinCache(uint32 ThreadId, int32 BinIndex)
+			{
+				TArray<FThreadBinCache>& Caches = ThreadCaches.FindOrAdd(ThreadId);
+				if (Caches.IsEmpty())
+				{
+					Caches.SetNum(Bins.Num());
+				}
+				return Caches[BinIndex];
+			}
+
+			bool ReserveSyntheticAddress(uint64 AllocationBytes, uint64& Address)
+			{
+				if (AllocationBytes == 0 || AllocationBytes > AddressSpanBytes)
+				{
+					return Fail(TEXT("synthetic_address_exhausted"), TEXT("A modeled backend allocation does not fit in the configured address range."));
+				}
+				uint64 AlignedAddress = 0;
+				if (!AlignUp(NextSyntheticAddress, Config.Environment.BinnedPageSizeBytes, AlignedAddress))
+				{
+					return Fail(TEXT("synthetic_address_overflow"), TEXT("Synthetic address alignment overflowed."));
+				}
+				if (AlignedAddress > Config.Environment.AddressSpaceLimit - AllocationBytes)
+				{
+					AlignedAddress = Config.Environment.AddressSpaceStart;
+					if (!AlignUp(AlignedAddress, Config.Environment.BinnedPageSizeBytes, AlignedAddress) ||
+						AlignedAddress > Config.Environment.AddressSpaceLimit - AllocationBytes)
+					{
+						return Fail(TEXT("synthetic_address_exhausted"), TEXT("No synthetic address range is available for the modeled backend allocation."));
+					}
+				}
+				Address = AlignedAddress;
+				NextSyntheticAddress = AlignedAddress + AllocationBytes;
+				return true;
+			}
+
+			void RecordMetadataAddress(uint64 Address)
+			{
+				const uint64 RelativeAddress = Address - Config.Environment.AddressSpaceStart;
+				const uint64 CollisionKey = RelativeAddress >> MetadataHashKeyShift;
+				const uint64 BucketIndex = CollisionKey & (MaxHashBuckets - 1);
+				TSet<uint64>* Existing = BucketKeys.Find(BucketIndex);
+				if (!Existing)
+				{
+					BucketKeys.Add(BucketIndex, TSet<uint64>{ CollisionKey });
+				}
+				else if (!Existing->Contains(CollisionKey))
+				{
+					Existing->Add(CollisionKey);
+					++AdditionalHashBucketEntries;
+				}
+
+				if (!PoolInfoKeys.Contains(CollisionKey))
+				{
+					PoolInfoKeys.Add(CollisionKey);
+					++Result.Metadata.PoolInfoArrayCount;
+				}
+			}
+
+			bool BuildSummaries()
+			{
+				const uint64 BucketEntriesPerChunk = std::max<uint64>(
+					1, Config.Environment.BinnedAllocationGranularityBytes / HashBucketRecordBytes);
+				const uint64 CollisionChunks =
+					(AdditionalHashBucketEntries + BucketEntriesPerChunk - 1) / BucketEntriesPerChunk;
+				if (!Multiply(CollisionChunks, Config.Environment.BinnedAllocationGranularityBytes,
+						Result.Metadata.CollisionHashBucketBytes) ||
+					!Multiply(Result.Metadata.PoolInfoArrayCount, PoolInfoArraySizeBytes,
+						Result.Metadata.PoolInfoArrayBytes))
+				{
+					return Fail(TEXT("metadata_size_overflow"), TEXT("Modeled metadata totals exceed the supported byte range."));
+				}
+				if (!Add(Result.Backend.MetadataRequests, CollisionChunks) ||
+					!Add(Result.Backend.MetadataRequests, Result.Metadata.PoolInfoArrayCount) ||
+					!Add(Result.Backend.MetadataRequestedBytes, Result.Metadata.CollisionHashBucketBytes) ||
+					!Add(Result.Backend.MetadataRequestedBytes, Result.Metadata.PoolInfoArrayBytes))
+				{
+					return Fail(TEXT("metadata_size_overflow"), TEXT("Modeled metadata backend requests exceed the supported range."));
+				}
+
+				for (int32 Index = 0; Index < Bins.Num(); ++Index)
+				{
+					const FBinState& Bin = Bins[Index];
+					FBinMetrics Metrics;
+					Metrics.BinSizeBytes = Bin.Definition.SizeBytes;
+					Metrics.LiveAllocations = Bin.LiveAllocations;
+					Metrics.TotalAllocations = Bin.TotalAllocations;
+					Metrics.LiveRequestedBytes = Bin.LiveRequestedBytes;
+					Metrics.LiveSlotCapacityBytes = Bin.LiveCapacityBytes;
+					Metrics.InternalWasteBytes = Bin.LiveCapacityBytes - Bin.LiveRequestedBytes;
+					for (const auto& ThreadCache : ThreadCaches)
+					{
+						Metrics.ThreadCacheFreeSlots += ThreadCache.Value[Index].Partial.Num();
+						Metrics.ThreadCacheFreeSlots += ThreadCache.Value[Index].Full.Num();
+					}
+					for (const TArray<int32>& Bundle : Bin.SharedBundles)
+					{
+						Metrics.SharedRecyclerFreeSlots += Bundle.Num();
+					}
+					for (int32 PageIndex : Bin.Pages)
+					{
+						const FPoolPage& Page = Pages[PageIndex];
+						if (Page.bActive)
+						{
+							++Metrics.PoolPageCount;
+							Metrics.PoolFreeSlots += Page.FreeSlots.Num();
+						}
+					}
+					if (!Add(Metrics.TotalUnusedSlots, Metrics.ThreadCacheFreeSlots) ||
+						!Add(Metrics.TotalUnusedSlots, Metrics.SharedRecyclerFreeSlots) ||
+						!Add(Metrics.TotalUnusedSlots, Metrics.PoolFreeSlots) ||
+						!Multiply(Metrics.TotalUnusedSlots, Metrics.BinSizeBytes, Metrics.TotalUnusedBinCapacityBytes) ||
+						!Add(Metrics.TotalPoolSlotCapacityBytes, Metrics.LiveSlotCapacityBytes) ||
+						!Add(Metrics.TotalPoolSlotCapacityBytes, Metrics.TotalUnusedBinCapacityBytes) ||
+						!Multiply(Metrics.PoolPageCount, Config.Environment.BinnedPageSizeBytes, Metrics.PoolReservedBytes))
+					{
+						return Fail(TEXT("pool_capacity_overflow"), TEXT("Modeled pool capacity or unused-bin totals exceed the supported byte range."));
+					}
+					if (Metrics.TotalPoolSlotCapacityBytes > Metrics.PoolReservedBytes)
+					{
+						return Fail(TEXT("pool_accounting_invariant"), TEXT("Reported slot capacity exceeds the reserved pool-page bytes."));
+					}
+					Metrics.PoolPageSlackBytes = Metrics.PoolReservedBytes - Metrics.TotalPoolSlotCapacityBytes;
+					Result.Bins.Add(Metrics);
+				}
+				if (!Add(Result.Metadata.ModeledMetadataBytes, Result.Metadata.InitialHashTableBytes) ||
+					!Add(Result.Metadata.ModeledMetadataBytes, Result.Metadata.CollisionHashBucketBytes) ||
+					!Add(Result.Metadata.ModeledMetadataBytes, Result.Metadata.PoolInfoArrayBytes))
+				{
+					return Fail(TEXT("metadata_size_overflow"), TEXT("Total modeled metadata exceeds the supported byte range."));
+				}
+				return true;
+			}
+
+			bool Fail(const FString& Code, const FString& Message)
+			{
+				AddDiagnostic(FDiagnostic::ESeverity::Error, Code, Message);
+				Result.bValid = false;
+				return false;
+			}
+
+			void AddDiagnostic(FDiagnostic::ESeverity Level, FString Code, FString Message)
+			{
+				Result.Diagnostics.Add(FDiagnostic{ Level, MoveTemp(Code), MoveTemp(Message) });
+			}
+
+			static bool Add(uint64& Value, uint64 Increment)
+			{
+				if (Value > MAX_uint64 - Increment)
+				{
+					return false;
+				}
+				Value += Increment;
+				return true;
+			}
+
+			static bool Multiply(uint64 Left, uint64 Right, uint64& Result)
+			{
+				if (Right != 0 && Left > MAX_uint64 / Right)
+				{
+					return false;
+				}
+				Result = Left * Right;
+				return true;
+			}
+
+			const FConfiguration& Config;
+			const FReplayInput& Input;
+			FReplayResult Result;
+			TArray<FBinState> Bins;
+			TArray<FSlot> Slots;
+			TArray<FPoolPage> Pages;
+			TMap<uint32, TArray<FThreadBinCache>> ThreadCaches;
+			TMap<uint64, FAllocationState> Allocations;
+			TMap<uint64, TSet<uint64>> BucketKeys;
+			TSet<uint64> PoolInfoKeys;
+			uint64 PoolInfoRecordBytes = 0;
+			uint64 HashBucketRecordBytes = 0;
+			uint64 NumPoolsPerAddressPage = 0;
+			uint64 PoolInfoArraySizeBytes = 0;
+			uint64 MaxHashBuckets = 0;
+			uint32 MetadataHashKeyShift = 0;
+			uint64 AdditionalHashBucketEntries = 0;
+			uint64 NextSyntheticAddress = 0;
+			uint64 AddressSpanBytes = 0;
+		};
+	}
+
+	FSimulationEvent FSimulationEvent::Allocation(
+		uint64 Sequence,
+		double TimeSeconds,
+		uint32 ThreadId,
+		uint64 Address,
+		uint64 SizeBytes,
+		uint32 AlignmentBytes)
+	{
+		return FSimulationEvent{ ESimulationEventKind::Allocate, Sequence, TimeSeconds, ThreadId, Address, SizeBytes, AlignmentBytes };
+	}
+
+	FSimulationEvent FSimulationEvent::Free(
+		uint64 Sequence,
+		double TimeSeconds,
+		uint32 ThreadId,
+		uint64 Address)
+	{
+		return FSimulationEvent{ ESimulationEventKind::Free, Sequence, TimeSeconds, ThreadId, Address, 0, 0 };
+	}
+
+	FSystemEnvironment FSystemEnvironment::Windows(
+		uint64 TotalPhysicalMemoryBytes,
+		uint32 OsPageSizeBytes,
+		uint32 BinnedPageSizeBytes,
+		uint32 BinnedAllocationGranularityBytes,
+		uint32 OsAllocationGranularityBytes)
+	{
+		uint64 AddressSpaceLimit = 0;
+		if (!RoundUpPowerOfTwo(TotalPhysicalMemoryBytes, AddressSpaceLimit))
+		{
+			AddressSpaceLimit = 0;
+		}
+		return FSystemEnvironment{
+			TEXT("Windows"),
+			TotalPhysicalMemoryBytes,
+			0,
+			AddressSpaceLimit,
+			OsPageSizeBytes,
+			BinnedPageSizeBytes,
+			BinnedAllocationGranularityBytes,
+			OsAllocationGranularityBytes,
+			8
+		};
+	}
+
+	FConfiguration FConfiguration::Standard(FSystemEnvironment Environment)
+	{
+		const uint32 Sizes[] = {
+			16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208,
+			256, 288, 320, 384, 448, 512, 560, 624, 720, 816, 912, 1008,
+			1168, 1392, 1520, 1680, 1872, 2032, 2256, 2608, 2976, 3264,
+			3632, 4080, 4368, 4672, 5040, 5456, 5952, 6544, 7280, 8176,
+			9360, 10912, 13104, 16368, 21840, 32752
+		};
+		FConfiguration Config;
+		Config.Environment = MoveTemp(Environment);
+		Config.Bins.Reserve(UE_ARRAY_COUNT(Sizes));
+		for (int32 Index = 0; Index < UE_ARRAY_COUNT(Sizes); ++Index)
+		{
+			const bool bDisabledWhenAggressive = Index >= UE_ARRAY_COUNT(Sizes) - 3;
+			Config.Bins.Add(FBinDefinition{ Sizes[Index], bDisabledWhenAggressive });
+		}
+		return Config;
+	}
+
+	FReplayResult Replay(const FConfiguration& InConfiguration, const FReplayInput& Input)
+	{
+		return FSimulator(InConfiguration, Input).Run();
+	}
+}

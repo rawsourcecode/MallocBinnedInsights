@@ -2,9 +2,20 @@
 An exploratory Unreal Insights plugin for understanding MallocBinned2, with
 future MallocBinned3 and MallocBinned4 models under consideration.
 
-The current Slate interface is a **sample-data prototype**. It does not read
-memory traces, simulate an allocator, or optimize configurations. Open the
-MallocBinned2 Insights tab from the Insights Tools menu in Unreal Insights.
+The current Slate interface is a **sample-data prototype**. It does not yet
+read memory traces or display simulator results. An initial UI-independent UE
+5.9.1 simulation core is available under `Source/MallocBinnedSimulation`; it replays
+ordered allocation/free events and models bin, cache, pool, backend-request,
+and metadata estimates from an explicit configuration. This first-pass model
+is not yet validated for exact engine parity. It does not simulate platform
+HAL behavior or OS system calls, and its metadata estimate uses synthetic
+address placement.
+The API uses Unreal containers and strings. Event arrays use `int32` indexing;
+diagnostics use `TArray64` because their count can exceed the event count.
+The model also limits total recorded pool slots (including released pages) to
+`MAX_int32` and reports an error if another pool would exceed that limit.
+
+Open the MallocBinned2 Insights tab from the Insights Tools menu in Unreal Insights.
 Select a sample bin to inspect its details. Use the toolbar to show or hide
 the dockable Overview, Bin Inspector, Caches, and Optimizer panels.
 The Overview lists the UE 5.9.1 standard MallocBinned2 bin sizes; aggressive
@@ -16,6 +27,8 @@ validated as deployable allocator configurations. Editing profiles does not run
 a simulation; the graph shows an illustrative baseline, not profile results.
 The alignment and thread-cache prefill settings are editable scenario values;
 they do not change the engine allocator.
+The simulator's Unreal automation test is `MallocBinnedInsights.Simulation.Replay`.
+
 See the [working design](docs/ai/plan/README.md) for the architecture and open questions.
 
 Study notes for MB2 are illustrated at my [blog post](https://rawsourcecode.io/posts/illustrated-overview-mb2-allocator-part-1).
@@ -43,7 +56,7 @@ Model-View-ViewModel structure. The prototype now includes:
   Optimizer views.
 - Updated styling, tooltips, icons, and default floating-window sizes.
 
-The interface uses sample data only; trace analysis, allocator simulation,
+The interface uses sample data only; trace analysis, UI integration,
 optimization, and MCP integration are not implemented yet.
 
 ## 21/12/2026
@@ -56,5 +69,17 @@ Continued the AI-assisted UI prototype:
 - Refined the sample graphs, bin inspector, and collapsible settings UI.
 - Added profile-editing automation tests.
 
-Profiles remain hypothetical and in memory only. Simulation, optimization,
-trace analysis, and MCP integration are still unavailable.
+At this point, profiles remained hypothetical and in memory only; simulation,
+optimization, trace analysis, and MCP integration were not yet available.
+
+## 22/12/2026
+
+Added the initial UE 5.9.1 simulation model (now under
+`Source/MallocBinnedSimulation`). It replays ordered alloc/free events with thread IDs,
+reports per-bin live/waste/cache/pool metrics, models abstract backend request
+sizes, and estimates allocator metadata from explicit system-environment
+settings. Trace ingestion, engine-parity validation, UI integration, and OS
+HAL/syscall simulation remain out of scope.
+
+The UnrealInsights build and simulation automation tests passed. Human
+validation of the AI-assisted implementation is pending.

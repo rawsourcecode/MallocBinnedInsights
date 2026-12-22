@@ -22,6 +22,7 @@ public class MallocBinnedInsights : ModuleRules
 				"SlateCore",
 				"TraceInsights",
 				"TraceServices",
+				"MallocBinnedSimulation",
 			});
 
 		// PrivateDefinitions.Add("WITH_EDITOR=0");

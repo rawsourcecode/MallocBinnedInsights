@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "MallocBinnedSimulation/Simulation.h"
 #include "ViewModels/MallocBinnedInsightsViewModel.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
@@ -49,6 +50,24 @@ bool FMallocBinnedInsightsProfileTest::RunTest(const FString& Parameters)
 	TestFalse(TEXT("Default aggressive setting remains unchanged"), Default->bAggressive);
 	TestEqual(TEXT("Default alignment remains unchanged"), Default->MaxSmallPoolAlignment, 256u);
 	TestEqual(TEXT("Default prefill remains unchanged"), Default->ThreadCachePrefillLimit, 32u);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMallocBinnedInsightsSimulationModuleTest,
+	"MallocBinnedInsights.Simulation.ModuleIntegration",
+	EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::EngineFilter)
+
+bool FMallocBinnedInsightsSimulationModuleTest::RunTest(const FString& Parameters)
+{
+	using namespace MallocBinnedSimulation::V5_9_1;
+
+	FConfiguration Config = FConfiguration::Standard(FSystemEnvironment::Windows(16ull * 1024 * 1024 * 1024));
+	FReplayInput Input;
+	Input.bCompleteFromAllocatorStartup = true;
+	Input.Events.Add(FSimulationEvent::Allocation(1, 0.0, 1, 0x1000, 8, 8));
+	const FReplayResult Result = Replay(Config, Input);
+	TestTrue(TEXT("Insights can call the simulation module"), Result.bValid);
+	TestEqual(TEXT("Simulation reports the requested bytes"), Result.LiveRequestedBytes, uint64(8));
 	return true;
 }
 
