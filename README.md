@@ -95,3 +95,13 @@ Added the initial UE 5.9.1 simulation and trace-backed Overview. See the
 [reviewer guide](docs/ai/ForHumans/SimulationGuide.md) for details.
 I'll spend the next two days reviewing and verifying the code before any
 further AI-assisted development. Engine-parity validation remains pending.
+
+## 23/12/2026
+
+Found an error in the simulation model: [`PoolHeaderSizeBytes`](https://github.com/rawsourcecode/MallocBinnedInsights/blob/7138c85c8b976973a3c6544f402555ad60026237/Source/MallocBinnedSimulation/Public/MallocBinnedSimulation/Simulation.h#L87) must represent
+the 16-byte `FPoolHeader`, not the 8-byte `FFreeBlock`. Updated the default
+and documentation accordingly.
+
+Carefully reviewed the simulation initialization and `FindBin` code. Added
+human-readable comments to clarify the implementation; review will continue
+after dec 24.

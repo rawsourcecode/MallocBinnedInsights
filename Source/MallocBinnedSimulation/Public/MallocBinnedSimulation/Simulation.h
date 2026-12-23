@@ -6,6 +6,10 @@
 
 namespace MallocBinnedSimulation::V5_9_1
 {
+	inline constexpr uint64 GiB = 1024ull * 1024ull * 1024ull;
+	inline constexpr uint64 MiB = 1024ull * 1024ull;
+	inline constexpr uint64 KiB = 1024ull;
+
 	enum class ESimulationEventKind
 	{
 		Allocate,
@@ -15,10 +19,12 @@ namespace MallocBinnedSimulation::V5_9_1
 	struct FSimulationEvent
 	{
 		ESimulationEventKind Kind = ESimulationEventKind::Allocate;
+
 		// Strictly increasing trace/provider order; do not sort concurrent events by timestamp.
 		uint64 Sequence = 0;
 		double TimeSeconds = 0.0;
 		uint32 ThreadId = 0;
+
 		// Trace address used only to match an allocation with its free.
 		uint64 Address = 0;
 		uint64 SizeBytes = 0;
@@ -53,7 +59,7 @@ namespace MallocBinnedSimulation::V5_9_1
 		uint32 OsAllocationGranularityBytes = 0;
 		uint32 PointerSizeBytes = 0;
 
-		static MALLOCBINNEDSIMULATION_API FSystemEnvironment Windows(
+		static MALLOCBINNEDSIMULATION_API FSystemEnvironment WindowsX64(
 			uint64 TotalPhysicalMemoryBytes,
 			uint32 OsPageSizeBytes = 4096,
 			uint32 BinnedPageSizeBytes = 65536,
@@ -78,7 +84,7 @@ namespace MallocBinnedSimulation::V5_9_1
 		uint32 CacheBundleCount = 64;
 		uint64 CacheBundleSizeBytes = 65536;
 		uint32 SharedRecyclerBundlesPerBin = 8;
-		uint32 PoolHeaderSizeBytes = 8;
+		uint32 PoolHeaderSizeBytes = 16; // Changing it requires fundamental allocator changes, Kept configurable only to expose and validate the modeled page-header layout.
 		FSystemEnvironment Environment;
 
 		static MALLOCBINNEDSIMULATION_API FConfiguration Standard(FSystemEnvironment Environment);

@@ -149,7 +149,7 @@ not a standalone executable or a command to paste into a shell:
 using namespace MallocBinnedSimulation::V5_9_1;
 
 FConfiguration Config = FConfiguration::Standard(
-    FSystemEnvironment::Windows(16ull * 1024 * 1024 * 1024));
+    FSystemEnvironment::Windows_x64(16ull * GiB));
 
 // Keep this example small enough to calculate by hand.
 Config.Bins = {{16, false}, {32, false}};
@@ -216,7 +216,7 @@ live capacity is `16 + 32 = 48`. Peak requested bytes were `9 + 17 = 26`
 after event 2, not at the end.
 
 The page reservation is much larger than 48 bytes: the first use of each bin
-creates a pool page. With the default 64 KiB modeled binned page and 8-byte
+creates a pool page. With the default 64 KiB modeled binned page and 16-byte
 header rule, this example creates one page for each bin. Cache reuse does
 not create another page. The same test idea appears in
 [`TestBinAccountingAndReuse`][test-reuse].
@@ -275,7 +275,7 @@ bin table; it does not inspect a live process.
 | `CacheBundleCount` | 64 | Count side of the modeled per-bundle capacity |
 | `CacheBundleSizeBytes` | 65,536 | Byte side of the modeled per-bundle capacity |
 | `SharedRecyclerBundlesPerBin` | 8 | Maximum stored full bundles per bin; validation caps it at 8 |
-| `PoolHeaderSizeBytes` | 8 | Input to the model's page-slot capacity calculation |
+| `PoolHeaderSizeBytes` | 16 | Input to the model's page-slot capacity calculation |
 | `Environment` | supplied by caller | Address range, memory size, page geometry, and pointer size |
 
 The standard table ends at 32,752 bytes normally, or 13,104 bytes when the
@@ -289,10 +289,10 @@ in the engine.
 
 ### 6.3 `FSystemEnvironment`
 
-[`FSystemEnvironment::Windows`][windows-env] takes total physical memory in
+[`FSystemEnvironment::Windows_x64`][windows-env] takes total physical memory in
 bytes and constructs a model environment with:
 
-- platform label `Windows`;
+- platform label `Windows_x64`;
 - start address `0` and exclusive address limit equal to physical bytes
   rounded up to a power of two;
 - default OS page size 4 KiB, binned page size 64 KiB, binned allocation
@@ -309,7 +309,7 @@ geometry, but target hardware and build settings must still be verified.
 `TotalPhysicalMemoryBytes` must be positive. The model validates an increasing
 address range, power-of-two OS and binned pages, binned pages of at least
 64 KiB, nonzero allocation granularities, pointer size 4 or 8, bin ordering,
-alignment settings, and other limits. `Windows` sets the address limit to zero
+alignment settings, and other limits. `Windows_x64` sets the address limit to zero
 when rounding a value above the largest representable power of two would
 overflow; initialization then rejects that environment.
 
@@ -479,11 +479,11 @@ header exceed the page, the model subtracts **one** slot. It creates a slot
 record for each slot, records a synthetic address for metadata, and counts a
 small-pool backend request of one modeled binned page.
 
-For a 64 KiB page and a 16-byte bin with the default 8-byte header:
+For a 64 KiB page and a 16-byte bin with the default 16-byte header:
 
 ```text
 initial floor(65,536 / 16) = 4,096 slots
-4,096 * 16 + 8 > 65,536, so subtract one
+4,096 * 16 + 16 > 65,536, so subtract one
 usable slots = 4,095
 slot capacity = 65,520 B; remaining page slack = 16 B
 ```
@@ -757,7 +757,7 @@ this repository; they require access to Epic's private engine repository.
 | Page/header geometry | [engine page header][engine-pool-header], [new pool path][engine-new-pool] | [`CreatePoolPage`][create-page] | Header size, slot count, remaining slack, supported page sizes |
 | Large allocation | [engine large path][engine-large] | [`AllocateLarge`][allocate-large] | Alignment, rounding, backend cache versus OS behavior |
 | Pointer-to-pool metadata | [mapping][engine-mapping], [metadata allocation][engine-metadata] | [`InitializeMetadataGeometry`][metadata-init], [`RecordMetadataAddress`][metadata-address] | Structure sizes, key calculation, synthetic address/collision limitations |
-| Windows inputs | [platform memory constants][engine-windows] | [`Windows`][windows-env] | Target provenance, page sizes, physical memory, address range |
+| Windows x64 inputs | [platform memory constants][engine-windows] | [`Windows_x64`][windows-env] | Target provenance, page sizes, physical memory, address range |
 | Incomplete allocation record | [provider unmatched-free handling][engine-missing-free] | [adapter conversion][trace-convert] | Placeholder provenance, omitted unknown state, warning interpretation |
 
 The engine also has build flags, platform-specific behavior, concurrency,
@@ -878,7 +878,7 @@ SIMULATOR
   by owner and release a page in the model only when no taken slots remain.
 ```
 
-For a 65,536-byte page, 16-byte slots, and the default 8-byte header, the
+For a 65,536-byte page, 16-byte slots, and the default 16-byte header, the
 model obtains 4,095 slots and 16 bytes of remaining slack. Its configurable
 header rule subtracts at most one slot; unusually large headers are a
 known limitation.

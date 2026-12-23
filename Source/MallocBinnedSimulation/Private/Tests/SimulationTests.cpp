@@ -18,7 +18,7 @@ namespace
 
 		FConfiguration MakeConfiguration()
 		{
-			FConfiguration Config = FConfiguration::Standard(FSystemEnvironment::Windows(16ull * 1024 * 1024 * 1024));
+			FConfiguration Config = FConfiguration::Standard(FSystemEnvironment::WindowsX64(16ull * GiB));
 			Config.Bins = {{16, false}, {32, false}};
 			Config.ThreadCachePrefillLimit = 0;
 			Config.CacheBundleCount = 4;
@@ -33,10 +33,11 @@ namespace
 			FReplayInput Input;
 			Input.bCompleteFromAllocatorStartup = true;
 			Input.Events = {
-				FSimulationEvent::Allocation(1, 0.0, 7, 0x1000, 9, 8),
-				FSimulationEvent::Allocation(2, 0.1, 7, 0x2000, 17, 8),
-				FSimulationEvent::Free(3, 0.2, 7, 0x1000),
-				FSimulationEvent::Allocation(4, 0.3, 7, 0x3000, 8, 8)};
+				FSimulationEvent::Allocation(/*Sequence*/ 1, /*TimeSeconds*/ 0.0, /*ThreadId*/ 7, /*Address*/ 0x1000, /*SizeBytes*/ 9, /*AlignmentBytes*/ 8),
+				FSimulationEvent::Allocation(/*Sequence*/ 2, /*TimeSeconds*/ 0.1, /*ThreadId*/ 7, /*Address*/ 0x2000, /*SizeBytes*/ 17, /*AlignmentBytes*/ 8),
+				FSimulationEvent::Free(/*Sequence*/ 3, /*TimeSeconds*/ 0.2, /*ThreadId*/ 7, /*Address*/ 0x1000),
+				FSimulationEvent::Allocation(/*Sequence*/ 4, /*TimeSeconds*/ 0.3, /*ThreadId*/ 7, /*Address*/ 0x3000, /*SizeBytes*/ 8, /*AlignmentBytes*/ 8)
+			};
 
 			const FReplayResult Result = Replay(Config, Input);
 			Check(Result.bValid, TEXT("valid allocation/free stream replays"));
@@ -60,15 +61,17 @@ namespace
 
 		void TestAlignmentPromotionAndAggressiveBins()
 		{
-			FConfiguration Config = FConfiguration::Standard(FSystemEnvironment::Windows(8ull * 1024 * 1024 * 1024));
+			FConfiguration Config = FConfiguration::Standard(FSystemEnvironment::WindowsX64(8ull * GiB));
 			Config.ThreadCachePrefillLimit = 0;
 			Config.bAggressiveMemorySaving = true;
 
 			FReplayInput Input;
 			Input.bCompleteFromAllocatorStartup = true;
 			Input.Events = {
-				FSimulationEvent::Allocation(1, 0.0, 1, 0x1000, 33, 32),
-				FSimulationEvent::Allocation(2, 0.1, 1, 0x2000, 14000, 16)};
+				FSimulationEvent::Allocation(/*Sequence*/ 1, /*TimeSeconds*/ 0.0, /*ThreadId*/ 1,
+					/*Address*/ 0x1000, /*SizeBytes*/ 33, /*AlignmentBytes*/ 32),
+				FSimulationEvent::Allocation(/*Sequence*/ 2, /*TimeSeconds*/ 0.1, /*ThreadId*/ 1,
+					/*Address*/ 0x2000, /*SizeBytes*/ 14000, /*AlignmentBytes*/ 16)};
 
 			const FReplayResult Result = Replay(Config, Input);
 			Check(Result.bValid, TEXT("aligned and large requests replay"));
@@ -94,7 +97,8 @@ namespace
 
 			FReplayInput Input;
 			Input.bCompleteFromAllocatorStartup = true;
-			Input.Events = {FSimulationEvent::Allocation(1, 0.0, 1, 0x1000, 17, 8)};
+			Input.Events = {FSimulationEvent::Allocation(/*Sequence*/ 1, /*TimeSeconds*/ 0.0, /*ThreadId*/ 1,
+				/*Address*/ 0x1000, /*SizeBytes*/ 17, /*AlignmentBytes*/ 8)};
 
 			const FReplayResult OriginalResult = Replay(Original, Input);
 			const FReplayResult EditedResult = Replay(Edited, Input);
@@ -117,9 +121,12 @@ namespace
 			FReplayInput Input;
 			Input.bCompleteFromAllocatorStartup = true;
 			Input.Events = {
-				FSimulationEvent::Allocation(1, 0.0, 11, 0x1000, 8, 8),
-				FSimulationEvent::Free(2, 0.1, 22, 0x1000),
-				FSimulationEvent::Allocation(3, 0.2, 22, 0x2000, 8, 8)};
+				FSimulationEvent::Allocation(/*Sequence*/ 1, /*TimeSeconds*/ 0.0, /*ThreadId*/ 11,
+					/*Address*/ 0x1000, /*SizeBytes*/ 8, /*AlignmentBytes*/ 8),
+				FSimulationEvent::Free(/*Sequence*/ 2, /*TimeSeconds*/ 0.1, /*ThreadId*/ 22,
+					/*Address*/ 0x1000),
+				FSimulationEvent::Allocation(/*Sequence*/ 3, /*TimeSeconds*/ 0.2, /*ThreadId*/ 22,
+					/*Address*/ 0x2000, /*SizeBytes*/ 8, /*AlignmentBytes*/ 8)};
 
 			const FReplayResult Result = Replay(Config, Input);
 			Check(Result.bValid, TEXT("cross-thread free replays"));
@@ -136,7 +143,8 @@ namespace
 			Config.ThreadCachePrefillLimit = 2;
 			FReplayInput Input;
 			Input.bCompleteFromAllocatorStartup = true;
-			Input.Events = {FSimulationEvent::Allocation(1, 0.0, 4, 0x1000, 8, 8)};
+			Input.Events = {FSimulationEvent::Allocation(/*Sequence*/ 1, /*TimeSeconds*/ 0.0, /*ThreadId*/ 4,
+				/*Address*/ 0x1000, /*SizeBytes*/ 8, /*AlignmentBytes*/ 8)};
 
 			const FReplayResult Result = Replay(Config, Input);
 			Check(Result.bValid, TEXT("single pool miss replays"));
@@ -158,12 +166,18 @@ namespace
 			FReplayInput Input;
 			Input.bCompleteFromAllocatorStartup = true;
 			Input.Events = {
-				FSimulationEvent::Allocation(1, 0.0, 1, 0x1000, 8, 8),
-				FSimulationEvent::Allocation(2, 0.1, 2, 0x2000, 8, 8),
-				FSimulationEvent::Allocation(3, 0.2, 3, 0x3000, 8, 8),
-				FSimulationEvent::Free(4, 0.3, 99, 0x1000),
-				FSimulationEvent::Free(5, 0.4, 99, 0x2000),
-				FSimulationEvent::Free(6, 0.5, 99, 0x3000)};
+				FSimulationEvent::Allocation(/*Sequence*/ 1, /*TimeSeconds*/ 0.0, /*ThreadId*/ 1,
+					/*Address*/ 0x1000, /*SizeBytes*/ 8, /*AlignmentBytes*/ 8),
+				FSimulationEvent::Allocation(/*Sequence*/ 2, /*TimeSeconds*/ 0.1, /*ThreadId*/ 2,
+					/*Address*/ 0x2000, /*SizeBytes*/ 8, /*AlignmentBytes*/ 8),
+				FSimulationEvent::Allocation(/*Sequence*/ 3, /*TimeSeconds*/ 0.2, /*ThreadId*/ 3,
+					/*Address*/ 0x3000, /*SizeBytes*/ 8, /*AlignmentBytes*/ 8),
+				FSimulationEvent::Free(/*Sequence*/ 4, /*TimeSeconds*/ 0.3, /*ThreadId*/ 99,
+					/*Address*/ 0x1000),
+				FSimulationEvent::Free(/*Sequence*/ 5, /*TimeSeconds*/ 0.4, /*ThreadId*/ 99,
+					/*Address*/ 0x2000),
+				FSimulationEvent::Free(/*Sequence*/ 6, /*TimeSeconds*/ 0.5, /*ThreadId*/ 99,
+					/*Address*/ 0x3000)};
 
 			const FReplayResult Result = Replay(Config, Input);
 			Check(Result.bValid, TEXT("pool prefill and shared-recycler stream replays"));
@@ -186,16 +200,26 @@ namespace
 			FReplayInput Input;
 			Input.bCompleteFromAllocatorStartup = true;
 			Input.Events = {
-				FSimulationEvent::Allocation(1, 0.0, 1, 0x1000, 32768, 8),
-				FSimulationEvent::Allocation(2, 0.1, 1, 0x2000, 32768, 8),
-				FSimulationEvent::Allocation(3, 0.2, 1, 0x3000, 32768, 8),
-				FSimulationEvent::Allocation(4, 0.3, 1, 0x4000, 32768, 8),
-				FSimulationEvent::Allocation(5, 0.4, 1, 0x5000, 32768, 8),
-				FSimulationEvent::Free(6, 0.5, 1, 0x1000),
-				FSimulationEvent::Free(7, 0.6, 1, 0x2000),
-				FSimulationEvent::Free(8, 0.7, 1, 0x3000),
-				FSimulationEvent::Free(9, 0.8, 1, 0x4000),
-				FSimulationEvent::Free(10, 0.9, 1, 0x5000)};
+				FSimulationEvent::Allocation(/*Sequence*/ 1, /*TimeSeconds*/ 0.0, /*ThreadId*/ 1,
+					/*Address*/ 0x1000, /*SizeBytes*/ 32768, /*AlignmentBytes*/ 8),
+				FSimulationEvent::Allocation(/*Sequence*/ 2, /*TimeSeconds*/ 0.1, /*ThreadId*/ 1,
+					/*Address*/ 0x2000, /*SizeBytes*/ 32768, /*AlignmentBytes*/ 8),
+				FSimulationEvent::Allocation(/*Sequence*/ 3, /*TimeSeconds*/ 0.2, /*ThreadId*/ 1,
+					/*Address*/ 0x3000, /*SizeBytes*/ 32768, /*AlignmentBytes*/ 8),
+				FSimulationEvent::Allocation(/*Sequence*/ 4, /*TimeSeconds*/ 0.3, /*ThreadId*/ 1,
+					/*Address*/ 0x4000, /*SizeBytes*/ 32768, /*AlignmentBytes*/ 8),
+				FSimulationEvent::Allocation(/*Sequence*/ 5, /*TimeSeconds*/ 0.4, /*ThreadId*/ 1,
+					/*Address*/ 0x5000, /*SizeBytes*/ 32768, /*AlignmentBytes*/ 8),
+				FSimulationEvent::Free(/*Sequence*/ 6, /*TimeSeconds*/ 0.5, /*ThreadId*/ 1,
+					/*Address*/ 0x1000),
+				FSimulationEvent::Free(/*Sequence*/ 7, /*TimeSeconds*/ 0.6, /*ThreadId*/ 1,
+					/*Address*/ 0x2000),
+				FSimulationEvent::Free(/*Sequence*/ 8, /*TimeSeconds*/ 0.7, /*ThreadId*/ 1,
+					/*Address*/ 0x3000),
+				FSimulationEvent::Free(/*Sequence*/ 9, /*TimeSeconds*/ 0.8, /*ThreadId*/ 1,
+					/*Address*/ 0x4000),
+				FSimulationEvent::Free(/*Sequence*/ 10, /*TimeSeconds*/ 0.9, /*ThreadId*/ 1,
+					/*Address*/ 0x5000)};
 
 			const FReplayResult Result = Replay(Config, Input);
 			Check(Result.bValid, TEXT("returning a bundle spanning pool pages replays"));
@@ -211,8 +235,10 @@ namespace
 			FReplayInput Input;
 			Input.bCompleteFromAllocatorStartup = true;
 			Input.Events = {
-				FSimulationEvent::Allocation(1, 0.0, 3, 0xA000, 70000, 16),
-				FSimulationEvent::Free(2, 0.1, 3, 0xA000)};
+				FSimulationEvent::Allocation(/*Sequence*/ 1, /*TimeSeconds*/ 0.0, /*ThreadId*/ 3,
+					/*Address*/ 0xA000, /*SizeBytes*/ 70000, /*AlignmentBytes*/ 16),
+				FSimulationEvent::Free(/*Sequence*/ 2, /*TimeSeconds*/ 0.1, /*ThreadId*/ 3,
+					/*Address*/ 0xA000)};
 
 			const FReplayResult Result = Replay(Config, Input);
 			Check(Result.bValid, TEXT("large allocation request replays"));
@@ -227,7 +253,8 @@ namespace
 		{
 			FConfiguration Config = MakeConfiguration();
 			FReplayInput Input;
-			Input.Events = {FSimulationEvent::Free(MAX_uint64, 0.0, 1, 0xBAD)};
+			Input.Events = {FSimulationEvent::Free(/*Sequence*/ MAX_uint64, /*TimeSeconds*/ 0.0,
+				/*ThreadId*/ 1, /*Address*/ 0xBAD)};
 
 			const FReplayResult Result = Replay(Config, Input);
 			Check(Result.bValid, TEXT("incomplete traces remain reportable"));
@@ -256,9 +283,12 @@ namespace
 			FReplayInput Input;
 			Input.bCompleteFromAllocatorStartup = true;
 			Input.Events = {
-				FSimulationEvent::Allocation(1, 0.0, 1, 0x1000, 64ull * 1024 * 1024, 8),
-				FSimulationEvent::Allocation(2, 0.1, 1, 0x2000, 64ull * 1024 * 1024, 8),
-				FSimulationEvent::Allocation(3, 0.2, 1, 0x3000, 64ull * 1024 * 1024, 8)};
+				FSimulationEvent::Allocation(/*Sequence*/ 1, /*TimeSeconds*/ 0.0, /*ThreadId*/ 1,
+					/*Address*/ 0x1000, /*SizeBytes*/ 64ull * 1024 * 1024, /*AlignmentBytes*/ 8),
+				FSimulationEvent::Allocation(/*Sequence*/ 2, /*TimeSeconds*/ 0.1, /*ThreadId*/ 1,
+					/*Address*/ 0x2000, /*SizeBytes*/ 64ull * 1024 * 1024, /*AlignmentBytes*/ 8),
+				FSimulationEvent::Allocation(/*Sequence*/ 3, /*TimeSeconds*/ 0.2, /*ThreadId*/ 1,
+					/*Address*/ 0x3000, /*SizeBytes*/ 64ull * 1024 * 1024, /*AlignmentBytes*/ 8)};
 
 			const FReplayResult Result = Replay(Config, Input);
 			Check(Result.bValid, TEXT("metadata addresses across hash keys replay"));
@@ -268,11 +298,11 @@ namespace
 		void TestEnvironmentChangesMetadataEstimate()
 		{
 			FConfiguration Small = MakeConfiguration();
-			Small.Environment.TotalPhysicalMemoryBytes = 8ull * 1024 * 1024 * 1024;
-			Small.Environment.AddressSpaceLimit = 8ull * 1024 * 1024 * 1024;
+			Small.Environment.TotalPhysicalMemoryBytes = 8ull * GiB;
+			Small.Environment.AddressSpaceLimit = 8ull * GiB;
 			FConfiguration Large = Small;
-			Large.Environment.TotalPhysicalMemoryBytes = 512ull * 1024 * 1024 * 1024;
-			Large.Environment.AddressSpaceLimit = 512ull * 1024 * 1024 * 1024;
+			Large.Environment.TotalPhysicalMemoryBytes = 512ull * GiB;
+			Large.Environment.AddressSpaceLimit = 512ull * GiB;
 
 			const FReplayResult SmallResult = Replay(Small, FReplayInput{});
 			const FReplayResult LargeResult = Replay(Large, FReplayInput{});
@@ -285,14 +315,14 @@ namespace
 		void TestPowerOfTwoBoundaries()
 		{
 			const uint64 HighestPowerOfTwo = uint64(1) << 63;
-			Check(FSystemEnvironment::Windows(0).AddressSpaceLimit == 0, TEXT("zero memory rounds to zero"));
-			Check(FSystemEnvironment::Windows(1).AddressSpaceLimit == 1, TEXT("one rounds to one"));
-			Check(FSystemEnvironment::Windows(3).AddressSpaceLimit == 4, TEXT("non-power-of-two memory rounds up"));
-			Check(FSystemEnvironment::Windows(HighestPowerOfTwo).AddressSpaceLimit == HighestPowerOfTwo,
+			Check(FSystemEnvironment::WindowsX64(0).AddressSpaceLimit == 0, TEXT("zero memory rounds to zero"));
+			Check(FSystemEnvironment::WindowsX64(1).AddressSpaceLimit == 1, TEXT("one rounds to one"));
+			Check(FSystemEnvironment::WindowsX64(3).AddressSpaceLimit == 4, TEXT("non-power-of-two memory rounds up"));
+			Check(FSystemEnvironment::WindowsX64(HighestPowerOfTwo).AddressSpaceLimit == HighestPowerOfTwo,
 				TEXT("highest representable power of two rounds without overflow"));
-			Check(FSystemEnvironment::Windows(HighestPowerOfTwo + 1).AddressSpaceLimit == 0,
+			Check(FSystemEnvironment::WindowsX64(HighestPowerOfTwo + 1).AddressSpaceLimit == 0,
 				TEXT("memory above the highest power of two is rejected"));
-			Check(FSystemEnvironment::Windows(MAX_uint64).AddressSpaceLimit == 0,
+			Check(FSystemEnvironment::WindowsX64(MAX_uint64).AddressSpaceLimit == 0,
 				TEXT("maximum memory value is rejected"));
 
 			FConfiguration Config = MakeConfiguration();
@@ -310,7 +340,8 @@ namespace
 
 			Config = MakeConfiguration();
 			FReplayInput Input;
-			Input.Events = {FSimulationEvent::Allocation(1, 0.0, 1, 0x1000, 8, 0)};
+			Input.Events = {FSimulationEvent::Allocation(/*Sequence*/ 1, /*TimeSeconds*/ 0.0, /*ThreadId*/ 1,
+				/*Address*/ 0x1000, /*SizeBytes*/ 8, /*AlignmentBytes*/ 0)};
 			const FReplayResult InvalidAlignment = Replay(Config, Input);
 			Check(!InvalidAlignment.bValid && !InvalidAlignment.Diagnostics.IsEmpty() &&
 				InvalidAlignment.Diagnostics.Last().Code == TEXT("invalid_event_alignment"),
@@ -322,20 +353,23 @@ namespace
 			FConfiguration Config = MakeConfiguration();
 			Config.Environment.BinnedAllocationGranularityBytes = 3;
 			FReplayInput Input;
-			Input.Events = {FSimulationEvent::Allocation(1, 0.0, 1, 0x1000, 70000, 16)};
+			Input.Events = {FSimulationEvent::Allocation(/*Sequence*/ 1, /*TimeSeconds*/ 0.0, /*ThreadId*/ 1,
+				/*Address*/ 0x1000, /*SizeBytes*/ 70000, /*AlignmentBytes*/ 16)};
 			const FReplayResult ArbitraryAlignment = Replay(Config, Input);
 			Check(ArbitraryAlignment.bValid && ArbitraryAlignment.Backend.LargeRequestedBytes == 70002,
 				TEXT("non-power-of-two granularity rounds to its next multiple"));
 
 			Config = MakeConfiguration();
-			Input.Events = {FSimulationEvent::Allocation(1, 0.0, 1, 0x1000, MAX_uint64, 16)};
+			Input.Events = {FSimulationEvent::Allocation(/*Sequence*/ 1, /*TimeSeconds*/ 0.0, /*ThreadId*/ 1,
+				/*Address*/ 0x1000, /*SizeBytes*/ MAX_uint64, /*AlignmentBytes*/ 16)};
 			const FReplayResult Overflow = Replay(Config, Input);
 			Check(!Overflow.bValid && !Overflow.Diagnostics.IsEmpty() &&
 				Overflow.Diagnostics.Last().Code == TEXT("large_allocation_size_overflow"),
 				TEXT("alignment overflow is reported"));
 
 			Config.Environment.BinnedAllocationGranularityBytes = 18;
-			Input.Events = {FSimulationEvent::Allocation(1, 0.0, 1, 0x1000, MAX_uint64 - 15, 16)};
+			Input.Events = {FSimulationEvent::Allocation(/*Sequence*/ 1, /*TimeSeconds*/ 0.0, /*ThreadId*/ 1,
+				/*Address*/ 0x1000, /*SizeBytes*/ MAX_uint64 - 15, /*AlignmentBytes*/ 16)};
 			const FReplayResult AlreadyAligned = Replay(Config, Input);
 			Check(!AlreadyAligned.bValid && !AlreadyAligned.Diagnostics.IsEmpty() &&
 				AlreadyAligned.Diagnostics.Last().Code == TEXT("synthetic_address_exhausted"),
@@ -347,8 +381,10 @@ namespace
 			FConfiguration Config = MakeConfiguration();
 			FReplayInput Input;
 			Input.Events = {
-				FSimulationEvent::Allocation(2, 0.0, 1, 0x1000, 8, 8),
-				FSimulationEvent::Free(2, 0.1, 1, 0x1000)};
+				FSimulationEvent::Allocation(/*Sequence*/ 2, /*TimeSeconds*/ 0.0, /*ThreadId*/ 1,
+					/*Address*/ 0x1000, /*SizeBytes*/ 8, /*AlignmentBytes*/ 8),
+				FSimulationEvent::Free(/*Sequence*/ 2, /*TimeSeconds*/ 0.1, /*ThreadId*/ 1,
+					/*Address*/ 0x1000)};
 
 			const FReplayResult Result = Replay(Config, Input);
 			Check(!Result.bValid, TEXT("duplicate sequence numbers are rejected"));

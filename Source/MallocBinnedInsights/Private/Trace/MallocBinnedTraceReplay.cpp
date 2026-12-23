@@ -72,7 +72,7 @@ namespace UE::Insights::MemoryProfiler::MallocBinned
 	FConfiguration MakeTraceConfiguration(const FAllocatorProfile& Profile, uint32 MemoryGiB)
 	{
 		FConfiguration Configuration = FConfiguration::Standard(
-			FSystemEnvironment::Windows(static_cast<uint64>(MemoryGiB) * 1024 * 1024 * 1024));
+			FSystemEnvironment::WindowsX64(static_cast<uint64>(MemoryGiB) * GiB));
 		Configuration.Bins.Reset();
 		for (const FProfileBin& Bin : Profile.Bins)
 		{

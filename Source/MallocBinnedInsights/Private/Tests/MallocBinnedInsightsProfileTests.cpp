@@ -103,10 +103,11 @@ bool FMallocBinnedInsightsSimulationModuleTest::RunTest(const FString& Parameter
 {
 	using namespace MallocBinnedSimulation::V5_9_1;
 
-	FConfiguration Config = FConfiguration::Standard(FSystemEnvironment::Windows(16ull * 1024 * 1024 * 1024));
+	FConfiguration Config = FConfiguration::Standard(FSystemEnvironment::WindowsX64(16ull * GiB));
 	FReplayInput Input;
 	Input.bCompleteFromAllocatorStartup = true;
-	Input.Events.Add(FSimulationEvent::Allocation(1, 0.0, 1, 0x1000, 8, 8));
+	Input.Events.Add(FSimulationEvent::Allocation(/*Sequence*/ 1, /*TimeSeconds*/ 0.0, /*ThreadId*/ 1,
+		/*Address*/ 0x1000, /*SizeBytes*/ 8, /*AlignmentBytes*/ 8));
 	const FReplayResult Result = Replay(Config, Input);
 	TestTrue(TEXT("Insights can call the simulation module"), Result.bValid);
 	TestEqual(TEXT("Simulation reports the requested bytes"), Result.LiveRequestedBytes, uint64(8));

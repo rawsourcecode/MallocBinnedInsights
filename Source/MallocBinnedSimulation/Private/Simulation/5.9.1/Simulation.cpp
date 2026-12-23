@@ -15,19 +15,19 @@ namespace MallocBinnedSimulation::V5_9_1
 		constexpr uint32 MinimumBinAlignment = 8;
 		constexpr uint32 MaximumDefaultRecyclerBundles = 8;
 
-		bool IsPowerOfTwo(uint64 Value)
+		bool IsPowerOfTwo(const uint64 Value)
 		{
 			return Value != 0 && FMath::IsPowerOfTwo(Value);
 		}
 
-		bool RoundUpPowerOfTwo(uint64 Value, uint64& Result)
+		bool RoundUpPowerOfTwo(const uint64 Value, uint64& Result)
 		{
 			if (Value == 0)
 			{
 				Result = 0;
 				return true;
 			}
-			if (Value > (uint64(1) << 63))
+			if (Value > (static_cast<uint64>(1) << 63))
 			{
 				return false;
 			}
@@ -35,7 +35,7 @@ namespace MallocBinnedSimulation::V5_9_1
 			return true;
 		}
 
-		bool AlignUp(uint64 Value, uint64 Alignment, uint64& Result)
+		bool AlignUp(const uint64 Value, const uint64 Alignment, uint64& Result)
 		{
 			// AlignArbitrary can overflow its intermediate sum even when the result fits.
 			if (Alignment == 0)
@@ -52,12 +52,12 @@ namespace MallocBinnedSimulation::V5_9_1
 			return true;
 		}
 
-		bool IsValidAlignment(uint32 Alignment)
+		bool IsValidAlignment(const uint32 Alignment)
 		{
 			return IsPowerOfTwo(Alignment);
 		}
 
-		uint64 BundleCapacity(const FConfiguration& Config, uint32 BinSize)
+		uint64 BundleCapacity(const FConfiguration& Config, const uint32 BinSize)
 		{
 			const uint64 BySize = Config.CacheBundleSizeBytes / BinSize;
 			return std::max<uint64>(1, std::min<uint64>(Config.CacheBundleCount, BySize));
@@ -100,7 +100,7 @@ namespace MallocBinnedSimulation::V5_9_1
 			uint64 LiveRequestedBytes = 0;
 			uint64 LiveCapacityBytes = 0;
 			TArray<int32> Pages;
-			TArray<TArray<int32>> SharedBundles;
+			TArray<TArray<int32>> SharedBundles; // Models memory in the GlobalRecycler (i.e. thread-shared cache)
 		};
 
 		class FSimulator
@@ -225,12 +225,15 @@ namespace MallocBinnedSimulation::V5_9_1
 				{
 					return Fail(TEXT("invalid_alignment_configuration"), TEXT("Standard and maximum small-pool alignments must be valid powers of two."));
 				}
-				if (Config.PoolHeaderSizeBytes == 0 ||
-					Config.CacheBundleCount == 0 ||
+				if (Config.PoolHeaderSizeBytes != 16)
+				{
+					return Fail(TEXT("invalid_pool_header_size"), TEXT("Pool-header size must be 16, changing this value requires re-design of the allocator itself."));
+				}
+				if (Config.CacheBundleCount == 0 ||
 					Config.CacheBundleCount > std::numeric_limits<uint8>::max() ||
 					Config.CacheBundleSizeBytes == 0)
 				{
-					return Fail(TEXT("invalid_allocator_limits"), TEXT("Pool-header size and cache bundle limits are invalid."));
+					return Fail(TEXT("invalid_allocator_limits"), TEXT("Cache bundle limits are invalid."));
 				}
 				if (Config.ThreadCachePrefillLimit > static_cast<uint32>(std::numeric_limits<int32>::max()))
 				{
@@ -274,28 +277,50 @@ namespace MallocBinnedSimulation::V5_9_1
 				return true;
 			}
 
-			bool InitializeMetadataGeometry()
+			bool InitializeMetadataGeometry() // Code here highlights internals at FPtrToPoolMapping::Init and FPtrToPoolMapping::GetHashBucketAndPoolIndices
 			{
 				const uint64 PointerBytes = Config.Environment.PointerSizeBytes;
+				
+				// This is sizeof(FPoolInfo)
+				// 8 comes from adding sizeof:
+				// - uint16_t		Taken;
+				// - ECanary		Canary; where `enum class ECanary : uint16_t` 
+				// - uint32_t		AllocSize;
+				// 3 * PointerBytes comes from adding sizeof:
+				// - FFreeBlock*	FirstFreeBlock;
+				// - FPoolInfo*		Next;
+				// - FPoolInfo**	PtrToPrevNext;
 				PoolInfoRecordBytes = 8 + 3 * PointerBytes;
+
+				// This is sizeof(FPoolHashBucket)
+				// 4 * PointerBytes comes from adding sizeof:
+				// UPTRINT			 				BucketIndex; 
+				// typename AllocType::FPoolInfo* 	FirstPool;
+				// FPoolHashBucket* 				Prev; 
+				// FPoolHashBucket* 				Next; 
 				HashBucketRecordBytes = 4 * PointerBytes;
+				
 				NumPoolsPerAddressPage = Config.Environment.BinnedPageSizeBytes / PoolInfoRecordBytes;
 				if (NumPoolsPerAddressPage == 0)
 				{
 					return Fail(TEXT("invalid_pool_info_geometry"), TEXT("The binned page is too small for a pool-info array."));
 				}
 
-				const uint32 PageShift = FMath::CeilLogTwo(Config.Environment.BinnedPageSizeBytes);
-				const uint32 PoolsShift = static_cast<uint32>(FMath::CeilLogTwo64(NumPoolsPerAddressPage));
-				const uint32 HashKeyShift = PageShift + PoolsShift;
+				// CollisionTagBits | HashBucketIndexBits [HashKeyShift] | PoolIndexBits [PoolsShift] | ActualAllocationIndexBits [PageShift]
+				const uint32 PageShift = FMath::CeilLogTwo(Config.Environment.BinnedPageSizeBytes); // Identifies an actual allocation in a page of bins, which are returned to users via FMemory::Malloc
+				const uint32 PoolsShift = static_cast<uint32>(FMath::CeilLogTwo64(NumPoolsPerAddressPage)); // Identifies a pool in a page of pools
+				const uint32 HashKeyShift = PageShift + PoolsShift; // Identifies a hash-bucket index in a table of hash-buckets plus a CollisionTag
 				if (HashKeyShift >= 63)
 				{
 					return Fail(TEXT("invalid_hash_geometry"), TEXT("Configured page geometry produces an unsupported hash key."));
 				}
 				MetadataHashKeyShift = HashKeyShift;
 
-				const uint64 AddressSpan =
-					Config.Environment.AddressSpaceLimit - Config.Environment.AddressSpaceStart;
+				// MaxHashBuckets represents the total number of buckets of the HashMap (dependent on system settings like total RAM),
+				// a bucket points to a page of 2048 pools (for 64bit systems), and a pool points to 64KiB of memory consisting of the actual memory
+				// that the allocator returns to users
+				// Relevant code it's at FPtrToPoolMapping::Init
+				const uint64 AddressSpan = Config.Environment.AddressSpaceLimit - Config.Environment.AddressSpaceStart;
 				uint64 RoundedAddressSpan = 0;
 				if (!RoundUpPowerOfTwo(AddressSpan, RoundedAddressSpan))
 				{
@@ -307,6 +332,7 @@ namespace MallocBinnedSimulation::V5_9_1
 					return Fail(TEXT("address_range_too_small"), TEXT("The configured address range cannot contain one allocator hash bucket."));
 				}
 
+				// The initial bytes allocated for the HashBucketTable comes from TMallocBinnedCommon::AllocateHashBuckets() which is invoked by FMallocBinned2::FMallocBinned2()
 				uint64 RawHashBytes = 0;
 				if (!Multiply(MaxHashBuckets, HashBucketRecordBytes, RawHashBytes) ||
 					!AlignUp(RawHashBytes, Config.Environment.BinnedAllocationGranularityBytes, Result.Metadata.InitialHashTableBytes))
@@ -959,7 +985,7 @@ namespace MallocBinnedSimulation::V5_9_1
 		return FSimulationEvent{ ESimulationEventKind::Free, Sequence, TimeSeconds, ThreadId, Address, 0, 0 };
 	}
 
-	FSystemEnvironment FSystemEnvironment::Windows(
+	FSystemEnvironment FSystemEnvironment::WindowsX64(
 		uint64 TotalPhysicalMemoryBytes,
 		uint32 OsPageSizeBytes,
 		uint32 BinnedPageSizeBytes,
@@ -972,7 +998,7 @@ namespace MallocBinnedSimulation::V5_9_1
 			AddressSpaceLimit = 0;
 		}
 		return FSystemEnvironment{
-			TEXT("Windows"),
+			TEXT("WindowsX64"),
 			TotalPhysicalMemoryBytes,
 			0,
 			AddressSpaceLimit,
@@ -998,7 +1024,7 @@ namespace MallocBinnedSimulation::V5_9_1
 		Config.Bins.Reserve(UE_ARRAY_COUNT(Sizes));
 		for (int32 Index = 0; Index < UE_ARRAY_COUNT(Sizes); ++Index)
 		{
-			const bool bDisabledWhenAggressive = Index >= UE_ARRAY_COUNT(Sizes) - 3;
+			const bool bDisabledWhenAggressive = Index >= UE_ARRAY_COUNT(Sizes) - 3; // 16368, 21840, 32752 are disabled by default when AGGRESSIVE_MEMORY_SAVING is on
 			Config.Bins.Add(FBinDefinition{ Sizes[Index], bDisabledWhenAggressive });
 		}
 		return Config;
