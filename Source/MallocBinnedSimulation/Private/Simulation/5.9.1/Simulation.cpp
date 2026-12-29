@@ -5,14 +5,15 @@
 #include "Math/UnrealMathUtility.h"
 
 #include <algorithm>
-#include <cmath>
 #include <limits>
 
 namespace MallocBinnedSimulation::V5_9_1
 {
 	namespace
 	{
-		constexpr uint32 MinimumBinAlignment = 8;
+		constexpr uint32 MinimumPoolHeaderSize = 16;
+		constexpr uint32 MinimumBinSize = 8; // Now possible after Unreal introduced the FPoolHeader class
+		constexpr uint32 MinimumBinAlignment = 8; // Now possible after Unreal introduced the FPoolHeader class
 		constexpr uint32 MaximumDefaultRecyclerBundles = 8;
 
 		bool IsPowerOfTwo(const uint64 Value)
@@ -59,8 +60,8 @@ namespace MallocBinnedSimulation::V5_9_1
 
 		uint64 BundleCapacity(const FConfiguration& Config, const uint32 BinSize)
 		{
-			const uint64 BySize = Config.CacheBundleSizeBytes / BinSize;
-			return std::max<uint64>(1, std::min<uint64>(Config.CacheBundleCount, BySize));
+			const uint64 MaxBySize = Config.CacheBundleSizeBytes / BinSize;
+			return FMath::Clamp(/*X*/ MaxBySize, /*Min*/ 1, /*Max*/ Config.CacheBundleCount);
 		}
 
 		struct FSlot
@@ -149,7 +150,7 @@ namespace MallocBinnedSimulation::V5_9_1
 					bFirstEvent = false;
 					PreviousSequence = TraceEvent.Sequence;
 
-					if (!std::isfinite(TraceEvent.TimeSeconds) || TraceEvent.TimeSeconds < 0.0)
+					if (!FMath::IsFinite(TraceEvent.TimeSeconds) || TraceEvent.TimeSeconds < 0.0)
 					{
 						Fail(TEXT("invalid_timestamp"), TEXT("Each event must have a finite, non-negative timestamp."));
 						return MoveTemp(Result);
@@ -217,25 +218,28 @@ namespace MallocBinnedSimulation::V5_9_1
 				{
 					return Fail(TEXT("invalid_pointer_size"), TEXT("Pointer size must be 4 or 8 bytes."));
 				}
-				if (!IsPowerOfTwo(Config.StandardAlignmentBytes) ||
-					Config.StandardAlignmentBytes < MinimumBinAlignment ||
-					!IsPowerOfTwo(Config.MaximumSmallPoolAlignmentBytes) ||
-					Config.MaximumSmallPoolAlignmentBytes < Config.StandardAlignmentBytes ||
-					Config.MaximumSmallPoolAlignmentBytes > Config.Environment.BinnedPageSizeBytes)
-				{
-					return Fail(TEXT("invalid_alignment_configuration"), TEXT("Standard and maximum small-pool alignments must be valid powers of two."));
-				}
-				if (Config.PoolHeaderSizeBytes != 16)
+				if (Config.PoolHeaderSizeBytes != MinimumPoolHeaderSize)
 				{
 					return Fail(TEXT("invalid_pool_header_size"), TEXT("Pool-header size must be 16, changing this value requires re-design of the allocator itself."));
 				}
+				if (Config.StandardAlignmentBytes < MinimumBinAlignment ||
+					!IsAligned(Config.StandardAlignmentBytes, MinimumBinAlignment))
+				{
+					return Fail(TEXT("invalid_min_small_pool_alignment"), TEXT("Minimum small-pool alignment must be a multiple of 8 equal or greater than 8 bytes."));
+				}
+				if (!IsPowerOfTwo(Config.MaximumSmallPoolAlignmentBytes) ||
+					Config.MaximumSmallPoolAlignmentBytes < Config.StandardAlignmentBytes ||
+					Config.MaximumSmallPoolAlignmentBytes > Config.Environment.BinnedPageSizeBytes)
+				{
+					return Fail(TEXT("invalid_max_small_pool_alignment"), TEXT("Maximum small-pool alignment must be a valid power of two bigger than 16."));
+				}
 				if (Config.CacheBundleCount == 0 ||
-					Config.CacheBundleCount > std::numeric_limits<uint8>::max() ||
+					Config.CacheBundleCount > MAX_uint8 ||
 					Config.CacheBundleSizeBytes == 0)
 				{
 					return Fail(TEXT("invalid_allocator_limits"), TEXT("Cache bundle limits are invalid."));
 				}
-				if (Config.ThreadCachePrefillLimit > static_cast<uint32>(std::numeric_limits<int32>::max()))
+				if (Config.ThreadCachePrefillLimit > static_cast<uint32>(MAX_int32))
 				{
 					return Fail(TEXT("invalid_prefill_limit"), TEXT("Thread-cache prefill must fit in a signed 32-bit engine setting."));
 				}
@@ -243,10 +247,11 @@ namespace MallocBinnedSimulation::V5_9_1
 				uint32 PreviousBinSize = 0;
 				for (const FBinDefinition& Bin : Config.Bins)
 				{
-					if (Bin.SizeBytes < 16 || Bin.SizeBytes % MinimumBinAlignment != 0 ||
+					// Although bins of 8 bytes seem possible after the FPoolHeader class was introduced, 8b is not defined at SmallBinSizesInternal @ MallocBinned2.cpp, why?
+					if (Bin.SizeBytes < MinimumBinSize || !IsAligned(Bin.SizeBytes, MinimumBinAlignment) ||
 						Bin.SizeBytes <= PreviousBinSize)
 					{
-						return Fail(TEXT("invalid_bin_table"), TEXT("Bin sizes must be strictly increasing multiples of 8 bytes and at least 16 bytes."));
+						return Fail(TEXT("invalid_bin_table"), TEXT("Bin sizes must be strictly increasing multiples of 8 bytes and at least 8 bytes."));
 					}
 					PreviousBinSize = Bin.SizeBytes;
 					if (!Config.bAggressiveMemorySaving || !Bin.bDisabledWhenAggressive)
@@ -294,7 +299,7 @@ namespace MallocBinnedSimulation::V5_9_1
 
 				// This is sizeof(FPoolHashBucket)
 				// 4 * PointerBytes comes from adding sizeof:
-				// UPTRINT			 				BucketIndex; 
+				// UPTRINT			 				BucketIndex; similar to size_t i.e. uint32 if sizeof(void*) == 4 and uint64 if sizeof(void*) == 8  
 				// typename AllocType::FPoolInfo* 	FirstPool;
 				// FPoolHashBucket* 				Prev; 
 				// FPoolHashBucket* 				Next; 
@@ -383,6 +388,10 @@ namespace MallocBinnedSimulation::V5_9_1
 
 			bool FindBin(uint64 SizeBytes, uint32 AlignmentBytes, int32& BinIndex) const
 			{
+				// By default, MaxSmallSize is (32768-16)b and StandardAlignmentBytes is 16b, check Unreal function [bool UseSmallAlloc](https://github.com/EpicGames/UnrealEngine/blob/eda5199e4813e6c9e2bafd301b096b6c1715ddac/Engine/Source/Runtime/Core/Private/HAL/MallocBinned2.cpp#L569)
+				// alignment smaller than 16 is just handled as if this was aligned to 16 as 0xNNNNNNN0 is also a multiple of 1, 2, 4, 8
+				// if the alignment is less than 16 but not power of two the real allocator will treat this as undefined behavior but won't crash,
+				// we capture such events in ProcessAllocation instead
 				const uint64 MaxSmallSize = Bins.Last().Definition.SizeBytes;
 				if (SizeBytes <= MaxSmallSize && AlignmentBytes <= Config.StandardAlignmentBytes)
 				{
@@ -397,9 +406,10 @@ namespace MallocBinnedSimulation::V5_9_1
 					return false;
 				}
 
-				const uint32 EffectiveAlignment = std::max(AlignmentBytes, Config.StandardAlignmentBytes);
+				const uint32 EffectiveAlignment = FMath::Max(AlignmentBytes, Config.StandardAlignmentBytes);
 				uint64 AlignedSize = 0;
-				if (!AlignUp(std::max<uint64>(SizeBytes, 1), EffectiveAlignment, AlignedSize) ||
+				constexpr uint64 MIN_SIZE = 1;
+				if (!AlignUp(FMath::Max(SizeBytes, MIN_SIZE), EffectiveAlignment, AlignedSize) ||
 					AlignedSize > MaxSmallSize ||
 					EffectiveAlignment > Config.MaximumSmallPoolAlignmentBytes)
 				{

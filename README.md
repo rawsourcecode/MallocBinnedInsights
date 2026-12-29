@@ -105,3 +105,9 @@ and documentation accordingly.
 Carefully reviewed the simulation initialization and `FindBin` code. Added
 human-readable comments to clarify the implementation; review will continue
 after dec 24.
+
+## 26/12/2026
+
+More careful reading of the AI generated code (focused on alignment), studied the `FPoolHeader` class which was not there in Unreal 5.6, this new version seem to potentially allow bins and alignments of 8 bytes which is very cool, but not sure why they don't have a 8b bin in `SmallBinSizesInternal`, will read more about this!
+
+> No AI used today
