@@ -111,3 +111,17 @@ after dec 24.
 More careful reading of the AI generated code (focused on alignment), studied the `FPoolHeader` class which was not there in Unreal 5.6, this new version seem to potentially allow bins and alignments of 8 bytes which is very cool, but not sure why they don't have a 8b bin in `SmallBinSizesInternal`, will read more about this!
 
 > No AI used today
+
+## 30/12/2026
+
+Continued reading about the `FPoolHeader` and 8b alignment in MB2, apparently this is only useful for MB3 and MB4, MB2 is still tied to 16b as the smaller bin, also validated default static allocator for each platform on 5.9
+
+- [UEBuildWindows.cs:](https://github.com/EpicGames/UnrealEngine/blob/988708703f947a7ead031a6c58f820a2f72500d9/Engine/Source/Programs/UnrealBuildTool/Platform/Windows/UEBuildWindows.cs#L1512) MB3, this was MB2 on 5.6
+- [UEBuildLinux.cs:](https://github.com/EpicGames/UnrealEngine/blob/988708703f947a7ead031a6c58f820a2f72500d9/Engine/Source/Programs/UnrealBuildTool/Platform/Linux/UEBuildLinux.cs#L348) MB2, Important as this can be game servers
+- [UEBuildIOS.cs:](https://github.com/EpicGames/UnrealEngine/blob/988708703f947a7ead031a6c58f820a2f72500d9/Engine/Source/Programs/UnrealBuildTool/Platform/IOS/UEBuildIOS.cs#L701) MB2, there is a comment saying "Prefer MB2 as MB3 requires extended virtual address space entitlement"
+- [UEBuildMac.cs:](https://github.com/EpicGames/UnrealEngine/blob/988708703f947a7ead031a6c58f820a2f72500d9/Engine/Source/Programs/UnrealBuildTool/Platform/Mac/UEBuildMac.cs#L297) MB3
+- [UEBuildAndroid.cs:](https://github.com/EpicGames/UnrealEngine/blob/988708703f947a7ead031a6c58f820a2f72500d9/Engine/Source/Programs/UnrealBuildTool/Platform/Android/UEBuildAndroid.cs#L234) MB3
+
+So it seems like MB2 will be eventually deprecated.
+
+> No AI used today

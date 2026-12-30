@@ -12,8 +12,12 @@ namespace MallocBinnedSimulation::V5_9_1
 	namespace
 	{
 		constexpr uint32 MinimumPoolHeaderSize = 16;
-		constexpr uint32 MinimumBinSize = 8; // Now possible after Unreal introduced the FPoolHeader class
-		constexpr uint32 MinimumBinAlignment = 8; // Now possible after Unreal introduced the FPoolHeader class
+		
+		// size and alignment of 8 could be possible after Unreal introduced the FPoolHeader class,
+		// however such bins are only available in MB3 and MB4 right now, so we define 16 as the minimum
+		constexpr uint32 MinimumBinSize = 16; 
+		constexpr uint32 MinimumBinAlignment = 16;
+		
 		constexpr uint32 MaximumDefaultRecyclerBundles = 8;
 
 		bool IsPowerOfTwo(const uint64 Value)
@@ -222,10 +226,9 @@ namespace MallocBinnedSimulation::V5_9_1
 				{
 					return Fail(TEXT("invalid_pool_header_size"), TEXT("Pool-header size must be 16, changing this value requires re-design of the allocator itself."));
 				}
-				if (Config.StandardAlignmentBytes < MinimumBinAlignment ||
-					!IsAligned(Config.StandardAlignmentBytes, MinimumBinAlignment))
+				if (Config.StandardAlignmentBytes != MinimumBinAlignment)
 				{
-					return Fail(TEXT("invalid_min_small_pool_alignment"), TEXT("Minimum small-pool alignment must be a multiple of 8 equal or greater than 8 bytes."));
+					return Fail(TEXT("invalid_standard_small_pool_alignment"), TEXT("The 'standard' small-pool alignment must be 16."));
 				}
 				if (!IsPowerOfTwo(Config.MaximumSmallPoolAlignmentBytes) ||
 					Config.MaximumSmallPoolAlignmentBytes < Config.StandardAlignmentBytes ||
@@ -247,11 +250,13 @@ namespace MallocBinnedSimulation::V5_9_1
 				uint32 PreviousBinSize = 0;
 				for (const FBinDefinition& Bin : Config.Bins)
 				{
-					// Although bins of 8 bytes seem possible after the FPoolHeader class was introduced, 8b is not defined at SmallBinSizesInternal @ MallocBinned2.cpp, why?
-					if (Bin.SizeBytes < MinimumBinSize || !IsAligned(Bin.SizeBytes, MinimumBinAlignment) ||
+					// Although bins of 8 bytes seem possible after the FPoolHeader class was introduced, 8b is not defined at SmallBinSizesInternal @ MallocBinned2.cpp,
+					// only MB3 and MB4 have bins of 8 bytes so we enforce 16 as the minimum here
+					if (Bin.SizeBytes < MinimumBinSize ||
+						!IsAligned(Bin.SizeBytes, MinimumBinAlignment) ||
 						Bin.SizeBytes <= PreviousBinSize)
 					{
-						return Fail(TEXT("invalid_bin_table"), TEXT("Bin sizes must be strictly increasing multiples of 8 bytes and at least 8 bytes."));
+						return Fail(TEXT("invalid_bin_table"), TEXT("Bin sizes must be strictly increasing multiples of 16 bytes and at least 16 bytes."));
 					}
 					PreviousBinSize = Bin.SizeBytes;
 					if (!Config.bAggressiveMemorySaving || !Bin.bDisabledWhenAggressive)
@@ -976,31 +981,31 @@ namespace MallocBinnedSimulation::V5_9_1
 	}
 
 	FSimulationEvent FSimulationEvent::Allocation(
-		uint64 Sequence,
-		double TimeSeconds,
-		uint32 ThreadId,
-		uint64 Address,
-		uint64 SizeBytes,
-		uint32 AlignmentBytes)
+		const uint64 Sequence,
+		const double TimeSeconds,
+		const uint32 ThreadId,
+		const uint64 Address,
+		const uint64 SizeBytes,
+		const uint32 AlignmentBytes)
 	{
 		return FSimulationEvent{ ESimulationEventKind::Allocate, Sequence, TimeSeconds, ThreadId, Address, SizeBytes, AlignmentBytes };
 	}
 
 	FSimulationEvent FSimulationEvent::Free(
-		uint64 Sequence,
-		double TimeSeconds,
-		uint32 ThreadId,
-		uint64 Address)
+		const uint64 Sequence,
+		const double TimeSeconds,
+		const uint32 ThreadId,
+		const uint64 Address)
 	{
 		return FSimulationEvent{ ESimulationEventKind::Free, Sequence, TimeSeconds, ThreadId, Address, 0, 0 };
 	}
 
 	FSystemEnvironment FSystemEnvironment::WindowsX64(
-		uint64 TotalPhysicalMemoryBytes,
-		uint32 OsPageSizeBytes,
-		uint32 BinnedPageSizeBytes,
-		uint32 BinnedAllocationGranularityBytes,
-		uint32 OsAllocationGranularityBytes)
+		const uint64 TotalPhysicalMemoryBytes,
+		const uint32 OsPageSizeBytes,
+		const uint32 BinnedPageSizeBytes,
+		const uint32 BinnedAllocationGranularityBytes,
+		const uint32 OsAllocationGranularityBytes)
 	{
 		uint64 AddressSpaceLimit = 0;
 		if (!RoundUpPowerOfTwo(TotalPhysicalMemoryBytes, AddressSpaceLimit))

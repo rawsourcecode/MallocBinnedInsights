@@ -4,7 +4,8 @@
 #include "Containers/Array.h"
 #include "Containers/UnrealString.h"
 
-namespace MallocBinnedSimulation::V5_9_1
+// This is for MB2, will refactor once we care about MB3, MB4 and MB-GPU
+namespace MallocBinnedSimulation::V5_9_1 
 {
 	inline constexpr uint64 GiB = 1024ull * 1024ull * 1024ull;
 	inline constexpr uint64 MiB = 1024ull * 1024ull;
@@ -78,13 +79,13 @@ namespace MallocBinnedSimulation::V5_9_1
 		TArray<FBinDefinition> Bins;
 		bool bAggressiveMemorySaving = false;
 		bool bThreadCachesEnabled = true;
-		uint32 StandardAlignmentBytes = 16; // 16 by default
+		uint32 StandardAlignmentBytes = 16; // 16 by default, changing this requires careful consideration, see MB3 and MB4 for reference
 		uint32 MaximumSmallPoolAlignmentBytes = 256;
 		uint32 ThreadCachePrefillLimit = 32;
 		uint32 CacheBundleCount = 64;
 		uint64 CacheBundleSizeBytes = 65536;
 		uint32 SharedRecyclerBundlesPerBin = 8;
-		uint32 PoolHeaderSizeBytes = 16; // 16 by default, changing this requires careful consideration
+		uint32 PoolHeaderSizeBytes = 16; // 16 by default, changing this requires careful consideration, see MB3 and MB4 for reference
 		FSystemEnvironment Environment;
 
 		static MALLOCBINNEDSIMULATION_API FConfiguration Standard(FSystemEnvironment Environment);
