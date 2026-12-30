@@ -130,3 +130,5 @@ So it seems like MB2 will be eventually deprecated.
 
 - MB4 is for future development of MB2, see relevant [CL here](https://github.com/EpicGames/UnrealEngine/commit/1f9b1db0fd6f65aa88ae2536699ff5d448173684), let's investigate this.
 - Did a first human (me) pass over `AllocateLarge()`, `AllocateSmall()` and `ReserveSyntheticAddress()` in the Simulation code.
+
+> No AI used today
