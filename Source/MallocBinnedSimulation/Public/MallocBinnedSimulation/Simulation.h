@@ -56,7 +56,7 @@ namespace MallocBinnedSimulation::V5_9_1
 		uint32 OsPageSizeBytes = 0;
 		uint32 BinnedPageSizeBytes = 0;
 		uint32 BinnedAllocationGranularityBytes = 0;
-		// Captured for platform provenance; current replay does not execute OS allocation APIs.
+		// Captured for platform provenance, current replay does not execute OS allocation APIs.
 		uint32 OsAllocationGranularityBytes = 0;
 		uint32 PointerSizeBytes = 0;
 

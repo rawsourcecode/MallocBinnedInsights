@@ -413,8 +413,8 @@ namespace MallocBinnedSimulation::V5_9_1
 
 				const uint32 EffectiveAlignment = FMath::Max(AlignmentBytes, Config.StandardAlignmentBytes);
 				uint64 AlignedSize = 0;
-				constexpr uint64 MIN_SIZE = 1;
-				if (!AlignUp(FMath::Max(SizeBytes, MIN_SIZE), EffectiveAlignment, AlignedSize) ||
+				constexpr uint64 MIN_BIN_SIZE = 1; // allocations of 0 bytes take a 16b bin, Unreal tried to improve this in MB3 https://github.com/EpicGames/UnrealEngine/commit/c7d6b3c43da9f806db2ac3ba5af855f63063dd24 however the change was backout
+				if (!AlignUp(FMath::Max(SizeBytes, MIN_BIN_SIZE), EffectiveAlignment, AlignedSize) ||
 					AlignedSize > MaxSmallSize ||
 					EffectiveAlignment > Config.MaximumSmallPoolAlignmentBytes)
 				{
@@ -436,8 +436,7 @@ namespace MallocBinnedSimulation::V5_9_1
 			{
 				FBinState& Bin = Bins[BinIndex];
 				int32 SlotIndex = 0;
-				const bool bUsedCache =
-					Config.bThreadCachesEnabled && TakeCachedSlot(TraceEvent.ThreadId, BinIndex, SlotIndex);
+				const bool bUsedCache = Config.bThreadCachesEnabled && TakeCachedSlot(TraceEvent.ThreadId, BinIndex, SlotIndex);
 				if (!bUsedCache)
 				{
 					int32 PageIndex = 0;
@@ -470,20 +469,27 @@ namespace MallocBinnedSimulation::V5_9_1
 					return Fail(TEXT("metric_overflow"), TEXT("Allocation totals exceed the supported numeric range."));
 				}
 
-				Allocations.Add(TraceEvent.Address, FAllocationState{
-					false, BinIndex, SlotIndex, TraceEvent.SizeBytes, BinSize, 0
-				});
-				Result.PeakLiveRequestedBytes =
-					std::max(Result.PeakLiveRequestedBytes, Result.LiveRequestedBytes);
+				Allocations.Add(
+					TraceEvent.Address,
+					FAllocationState{
+						/*bLarge*/ false,
+						BinIndex,
+						SlotIndex,
+						/*RequestedBytes*/ TraceEvent.SizeBytes,
+						/*CapacityBytes*/ BinSize,
+						/*BackendBytes*/ 0
+					});
+				Result.PeakLiveRequestedBytes = FMath::Max(Result.PeakLiveRequestedBytes, Result.LiveRequestedBytes);
 				return true;
 			}
 
 			bool AllocateLarge(const FSimulationEvent& TraceEvent)
 			{
-				const uint32 Alignment = std::max(TraceEvent.AlignmentBytes, Config.StandardAlignmentBytes);
+				const uint32 Alignment = FMath::Max(TraceEvent.AlignmentBytes, Config.StandardAlignmentBytes);
 				uint64 AlignedSize = 0;
-				uint64 BackendBytes = 0;
-				if (!AlignUp(std::max<uint64>(TraceEvent.SizeBytes, 1), Alignment, AlignedSize) ||
+				uint64 BackendBytes = 0; // The actual bytes allocated from the OS
+				constexpr uint64 MIN_BIN_SIZE = 1;
+				if (!AlignUp(FMath::Max(TraceEvent.SizeBytes, MIN_BIN_SIZE), Alignment, AlignedSize) ||
 					!AlignUp(AlignedSize, Config.Environment.BinnedAllocationGranularityBytes, BackendBytes))
 				{
 					return Fail(TEXT("large_allocation_size_overflow"), TEXT("Large allocation size overflows the supported byte range."));
@@ -509,11 +515,17 @@ namespace MallocBinnedSimulation::V5_9_1
 					return Fail(TEXT("metric_overflow"), TEXT("Large-allocation totals exceed the supported numeric range."));
 				}
 
-				Allocations.Add(TraceEvent.Address, FAllocationState{
-					true, 0, 0, TraceEvent.SizeBytes, BackendBytes, BackendBytes
-				});
-				Result.PeakLiveRequestedBytes =
-					std::max(Result.PeakLiveRequestedBytes, Result.LiveRequestedBytes);
+				Allocations.Add(
+					TraceEvent.Address,
+					FAllocationState{
+						/*bLarge*/ true,
+						/*BinIndex*/ 0,
+						/*SlotIndex*/ 0,
+						/*RequestBytes*/ TraceEvent.SizeBytes,
+						/*CapacityBytes*/ BackendBytes,
+						BackendBytes
+					});
+				Result.PeakLiveRequestedBytes = FMath::Max(Result.PeakLiveRequestedBytes, Result.LiveRequestedBytes);
 				return true;
 			}
 
@@ -524,9 +536,11 @@ namespace MallocBinnedSimulation::V5_9_1
 				{
 					if (!Result.bComplete)
 					{
-						AddDiagnostic(FDiagnostic::ESeverity::Warning, TEXT("unmatched_free"),
+						AddDiagnostic(
+							FDiagnostic::ESeverity::Warning,
+							TEXT("unmatched_free"),
 							FString::Printf(TEXT("Free at sequence %llu has no matching allocation in the captured interval; its allocator placement is unknown."),
-								static_cast<unsigned long long>(TraceEvent.Sequence)));
+							TraceEvent.Sequence));
 						return true;
 					}
 					return Fail(TEXT("unmatched_free"), TEXT("A complete-from-startup stream contains a free without a matching allocation."));
@@ -793,7 +807,7 @@ namespace MallocBinnedSimulation::V5_9_1
 				return true;
 			}
 
-			FThreadBinCache& GetThreadBinCache(uint32 ThreadId, int32 BinIndex)
+			FThreadBinCache& GetThreadBinCache(const uint32 ThreadId, const int32 BinIndex)
 			{
 				TArray<FThreadBinCache>& Caches = ThreadCaches.FindOrAdd(ThreadId);
 				if (Caches.IsEmpty())
@@ -803,32 +817,37 @@ namespace MallocBinnedSimulation::V5_9_1
 				return Caches[BinIndex];
 			}
 
-			bool ReserveSyntheticAddress(uint64 AllocationBytes, uint64& Address)
+			bool ReserveSyntheticAddress(const uint64 AllocationBytes, uint64& Address) // This function mimics FPlatformMemory::BinnedAllocFromOS
 			{
 				if (AllocationBytes == 0 || AllocationBytes > AddressSpanBytes)
 				{
 					return Fail(TEXT("synthetic_address_exhausted"), TEXT("A modeled backend allocation does not fit in the configured address range."));
 				}
-				uint64 AlignedAddress = 0;
-				if (!AlignUp(NextSyntheticAddress, Config.Environment.BinnedPageSizeBytes, AlignedAddress))
+				uint64 NextSyntheticAddressAligned = 0; // Aligned to a multiple of 64K
+				if (!AlignUp(NextSyntheticAddress, Config.Environment.BinnedPageSizeBytes, NextSyntheticAddressAligned))
 				{
 					return Fail(TEXT("synthetic_address_overflow"), TEXT("Synthetic address alignment overflowed."));
 				}
-				if (AlignedAddress > Config.Environment.AddressSpaceLimit - AllocationBytes)
+				
+				// Does NextSyntheticAddress overflow the Environment.AddressSpaceLimit?
+				if (NextSyntheticAddressAligned > Config.Environment.AddressSpaceLimit - AllocationBytes)
 				{
-					AlignedAddress = Config.Environment.AddressSpaceStart;
-					if (!AlignUp(AlignedAddress, Config.Environment.BinnedPageSizeBytes, AlignedAddress) ||
-						AlignedAddress > Config.Environment.AddressSpaceLimit - AllocationBytes)
+					// Wrap around the Environment.AddressSpaceLimit
+					NextSyntheticAddressAligned = Config.Environment.AddressSpaceStart;
+					if (!AlignUp(NextSyntheticAddressAligned, Config.Environment.BinnedPageSizeBytes, NextSyntheticAddressAligned) ||
+						NextSyntheticAddressAligned > Config.Environment.AddressSpaceLimit - AllocationBytes)
 					{
+						// Reconsider this, OS can commit to addresses bigger than AddressSpaceLimit which in this context is just the 
+						// available physical memory in the system, leaving for now just to study the case where this happens
 						return Fail(TEXT("synthetic_address_exhausted"), TEXT("No synthetic address range is available for the modeled backend allocation."));
 					}
 				}
-				Address = AlignedAddress;
-				NextSyntheticAddress = AlignedAddress + AllocationBytes;
+				Address = NextSyntheticAddressAligned;
+				NextSyntheticAddress = NextSyntheticAddressAligned + AllocationBytes;
 				return true;
 			}
 
-			void RecordMetadataAddress(uint64 Address)
+			void RecordMetadataAddress(const uint64 Address)
 			{
 				const uint64 RelativeAddress = Address - Config.Environment.AddressSpaceStart;
 				const uint64 CollisionKey = RelativeAddress >> MetadataHashKeyShift;
