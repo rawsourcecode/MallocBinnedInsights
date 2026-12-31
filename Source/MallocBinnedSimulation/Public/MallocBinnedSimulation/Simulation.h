@@ -136,18 +136,13 @@ namespace MallocBinnedSimulation::V5_9_1
 		uint64 LargeRequestedBytes = 0;
 		uint64 LargeReleases = 0;
 		uint64 LargeReleasedBytes = 0;
-		uint64 MetadataRequests = 0;
-		uint64 MetadataRequestedBytes = 0;
 	};
 
 	struct FMetadataMetrics
 	{
-		uint64 InitialHashTableBytes = 0;
-		uint64 CollisionHashBucketBytes = 0;
+		uint64 HashBucketBytes = 0;
 		uint64 PoolInfoArrayBytes = 0;
 		uint64 PoolInfoArrayCount = 0;
-		uint64 ModeledMetadataBytes = 0;
-		bool bUsesSyntheticAddressPlacement = true;
 		TArray<FString> UnmodeledComponents;
 	};
 

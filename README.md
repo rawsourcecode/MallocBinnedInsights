@@ -132,3 +132,10 @@ So it seems like MB2 will be eventually deprecated.
 - Did a first human (me) pass over `AllocateLarge()`, `AllocateSmall()` and `ReserveSyntheticAddress()` in the Simulation code.
 
 > No AI used today
+
+
+## 31/12/2026
+
+Improved metadata calculations and removed AI garbage, more study needed. Happy new year!
+
+> No AI used today

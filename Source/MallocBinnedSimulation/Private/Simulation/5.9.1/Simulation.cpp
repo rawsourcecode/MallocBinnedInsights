@@ -70,15 +70,15 @@ namespace MallocBinnedSimulation::V5_9_1
 
 		struct FSlot
 		{
-			int32 PageIndex = 0;
+			int32 PageIndex = 0; // The FPoolPage that owns this FSlot
 		};
 
-		struct FPoolPage
+		struct FPoolPage // Equivalent to FPoolInfo in MB2 terms
 		{
 			uint64 TakenSlots = 0;
 			uint64 BackendBytes = 0;
 			bool bActive = true;
-			TArray<int32> FreeSlots;
+			TArray<int32> FreeSlots; // The pool page is divided by the bin size that represents, each one of those entries is a "slot" identified by "the index" of such slot
 		};
 
 		struct FThreadBinCache
@@ -100,6 +100,11 @@ namespace MallocBinnedSimulation::V5_9_1
 		struct FBinState
 		{
 			FBinDefinition Definition;
+			
+			// Pool header related
+			bool FirstBinIsPoolHeader = false; // True if the pool header is considered the "first bin" of the pool page, otherwise the headers lives in the leftover slack memory of the pool page
+			uint64 LeftoverPageSlack = 0;
+			
 			uint64 LiveAllocations = 0;
 			uint64 TotalAllocations = 0;
 			uint64 LiveRequestedBytes = 0;
@@ -107,7 +112,96 @@ namespace MallocBinnedSimulation::V5_9_1
 			TArray<int32> Pages;
 			TArray<TArray<int32>> SharedBundles; // Models memory in the GlobalRecycler (i.e. thread-shared cache)
 		};
+		
+		// The address recorded by the unreal trace
+		struct FPointerMetadata
+		{
+			FPointerMetadata(
+				const uint64 InHashCollisionTag,
+				const uint64 InHashBucketIndex,
+				const uint64 InPoolInfoIndex,
+				const uint64 InBinIndex) :
+				HashCollisionTag(InHashCollisionTag),
+				HashBucketIndex(InHashBucketIndex),
+				PoolInfoIndex(InPoolInfoIndex),
+				BinIndex(InBinIndex)
+			{}
+						
+			uint64 HashCollisionTag;
+			uint64 HashBucketIndex;
+			uint64 PoolInfoIndex;
+			uint64 BinIndex;
+		};
+		
+		// Used to ignore the HashCollisionTag and predict collisions in the metadata hash bucket
+		struct FPointerLocationKeyFuncs : BaseKeyFuncs<FPointerMetadata, FPointerMetadata, /*bInAllowDuplicateKeys=*/false>
+		{
+			static FORCEINLINE const FPointerMetadata& GetSetKey(const FPointerMetadata& Element)
+			{
+				return Element;
+			}
 
+			static FORCEINLINE bool Matches(const FPointerMetadata& A, const FPointerMetadata& B)
+			{
+				return A.HashBucketIndex == B.HashBucketIndex &&
+					A.PoolInfoIndex == B.PoolInfoIndex &&
+					A.BinIndex == B.BinIndex;
+			}
+
+			static FORCEINLINE uint32 GetKeyHash(const FPointerMetadata& Key)
+			{
+				uint32 Hash = GetTypeHash(Key.HashBucketIndex);
+				Hash = HashCombineFast(Hash, GetTypeHash(Key.PoolInfoIndex));
+				Hash = HashCombineFast(Hash, GetTypeHash(Key.BinIndex));
+				return Hash;
+			}
+		};
+
+		// Used to unpack the metadata from an address recorded by the unreal trace
+		struct FPointerMetadataUnpacker
+		{
+			FPointerMetadataUnpacker() = default;
+
+			FPointerMetadataUnpacker(
+				const uint64 InPointerToPoolInfoShift,
+				const uint64 InPoolInfoToHashBucketShift,
+				const uint64 InHashKeyShift,
+				const uint64 InMaxHashBuckets,
+				const uint64 InPoolInfosPerPage) :
+				PointerToPoolInfoShift(InPointerToPoolInfoShift),
+				PoolInfoToHashBucketShift(InPoolInfoToHashBucketShift),
+				HashKeyShift(InHashKeyShift),
+				MaxHashBuckets(InMaxHashBuckets),
+				PoolInfosPerPage(InPoolInfosPerPage)
+			{}
+			
+			FPointerMetadata FromPointer(const uint64 Pointer) const
+			{
+				const uint64 BinMask = (PointerToPoolInfoShift < 64)
+					? ((1ull << PointerToPoolInfoShift) - 1)
+					: ~0ull;
+				const uint64 BucketMask = (MaxHashBuckets > 0) ? (MaxHashBuckets - 1) : 0;
+				const uint64 PoolMask = (PoolInfosPerPage > 0) ? (PoolInfosPerPage - 1) : 0;
+
+				const uint64 ShiftedHash = (HashKeyShift < 64) ? (Pointer >> HashKeyShift) : 0;
+				const uint64 ShiftedPool = (PointerToPoolInfoShift < 64) ? (Pointer >> PointerToPoolInfoShift) : 0;
+
+				return FPointerMetadata{
+					/*HashCollisionTag*/ ShiftedHash,
+					/*HashBucketIndex*/ ShiftedHash & BucketMask,
+					/*PoolInfoIndex*/ ShiftedPool & PoolMask,
+					/*BinIndex*/ Pointer & BinMask
+				};
+			}
+			
+		private:
+			uint64 PointerToPoolInfoShift = 0;
+			uint64 PoolInfoToHashBucketShift = 0;
+			uint64 HashKeyShift = 0;
+			uint64 MaxHashBuckets = 0;
+			uint64 PoolInfosPerPage = 0;
+		};
+				
 		class FSimulator
 		{
 		public:
@@ -315,16 +409,27 @@ namespace MallocBinnedSimulation::V5_9_1
 				{
 					return Fail(TEXT("invalid_pool_info_geometry"), TEXT("The binned page is too small for a pool-info array."));
 				}
-
-				// CollisionTagBits | HashBucketIndexBits [HashKeyShift] | PoolIndexBits [PoolsShift] | ActualAllocationIndexBits [PageShift]
-				const uint32 PageShift = FMath::CeilLogTwo(Config.Environment.BinnedPageSizeBytes); // Identifies an actual allocation in a page of bins, which are returned to users via FMemory::Malloc
-				const uint32 PoolsShift = static_cast<uint32>(FMath::CeilLogTwo64(NumPoolsPerAddressPage)); // Identifies a pool in a page of pools
-				const uint32 HashKeyShift = PageShift + PoolsShift; // Identifies a hash-bucket index in a table of hash-buckets plus a CollisionTag
+				
+				NumHashBucketsPerAddressPage = Config.Environment.BinnedPageSizeBytes / HashBucketRecordBytes;
+				if (NumHashBucketsPerAddressPage == 0)
+				{
+					return Fail(TEXT("invalid_hash_bucket_geometry"), TEXT("The binned page is too small for a pool-hash-bucket array."));
+				}
+				// E ---------------- D ------------------- C ----------------- B ---------------- A
+				// | CollisionTagBits | HashBucketIndexBits | PoolInfoIndexBits | PointerIndexBits |
+				
+				// From A to B: Get to the bitfield that represents the index of the PoolInfo in the metadata table
+				const uint32 PointerToPoolInfoShift = FMath::CeilLogTwo(Config.Environment.BinnedPageSizeBytes);
+				
+				// From B to C: Get to the bitfield that represents the index of the HashBucket in the metadata table
+				const uint32 PoolInfoToHashBucketShift = static_cast<uint32>(FMath::CeilLogTwo64(NumPoolsPerAddressPage));
+				
+				// From A to C: 
+				const uint32 HashKeyShift = PointerToPoolInfoShift + PoolInfoToHashBucketShift;
 				if (HashKeyShift >= 63)
 				{
 					return Fail(TEXT("invalid_hash_geometry"), TEXT("Configured page geometry produces an unsupported hash key."));
 				}
-				MetadataHashKeyShift = HashKeyShift;
 
 				// MaxHashBuckets represents the total number of buckets of the HashMap (dependent on system settings like total RAM),
 				// a bucket points to a page of 2048 pools (for 64bit systems), and a pool points to 64KiB of memory consisting of the actual memory
@@ -336,6 +441,7 @@ namespace MallocBinnedSimulation::V5_9_1
 				{
 					return Fail(TEXT("address_span_overflow"), TEXT("The configured address range is too large to model."));
 				}
+				
 				MaxHashBuckets = RoundedAddressSpan >> HashKeyShift;
 				if (MaxHashBuckets == 0)
 				{
@@ -345,18 +451,20 @@ namespace MallocBinnedSimulation::V5_9_1
 				// The initial bytes allocated for the HashBucketTable comes from TMallocBinnedCommon::AllocateHashBuckets() which is invoked by FMallocBinned2::FMallocBinned2()
 				uint64 RawHashBytes = 0;
 				if (!Multiply(MaxHashBuckets, HashBucketRecordBytes, RawHashBytes) ||
-					!AlignUp(RawHashBytes, Config.Environment.BinnedAllocationGranularityBytes, Result.Metadata.InitialHashTableBytes))
+					!AlignUp(RawHashBytes, Config.Environment.BinnedAllocationGranularityBytes, Result.Metadata.HashBucketBytes))
 				{
 					return Fail(TEXT("hash_table_size_overflow"), TEXT("The initial hash-table size overflows the supported byte range."));
 				}
-				Result.Backend.MetadataRequests = 1;
-				Result.Backend.MetadataRequestedBytes = Result.Metadata.InitialHashTableBytes;
-				if (!Multiply(NumPoolsPerAddressPage, PoolInfoRecordBytes, PoolInfoArraySizeBytes))
-				{
-					return Fail(TEXT("pool_info_size_overflow"), TEXT("Pool-info array size overflows the supported byte range."));
-				}
+				
 				NextSyntheticAddress = Config.Environment.AddressSpaceStart;
 				AddressSpanBytes = AddressSpan;
+				PointerMetadataUnpacker = FPointerMetadataUnpacker{
+					PointerToPoolInfoShift,
+					PoolInfoToHashBucketShift,
+					HashKeyShift,
+					MaxHashBuckets,
+					NumPoolsPerAddressPage,					
+				};
 				return true;
 			}
 
@@ -437,7 +545,7 @@ namespace MallocBinnedSimulation::V5_9_1
 				FBinState& Bin = Bins[BinIndex];
 				int32 SlotIndex = 0;
 				const bool bUsedCache = Config.bThreadCachesEnabled && TakeCachedSlot(TraceEvent.ThreadId, BinIndex, SlotIndex);
-				if (!bUsedCache)
+				if (!bUsedCache) // TODO: Track cache hits
 				{
 					int32 PageIndex = 0;
 					if (!TakePoolSlot(BinIndex, SlotIndex, PageIndex))
@@ -500,7 +608,7 @@ namespace MallocBinnedSimulation::V5_9_1
 				{
 					return false;
 				}
-				RecordMetadataAddress(SyntheticAddress);
+				// RecordMetadataAddress(SyntheticAddress); TODO: Use the new functions
 
 				if (!Add(Result.LargeAllocations.LiveAllocations, 1) ||
 					!Add(Result.LargeAllocations.TotalAllocations, 1) ||
@@ -632,8 +740,8 @@ namespace MallocBinnedSimulation::V5_9_1
 			}
 
 			bool PrefillThreadCache(
-				uint32 ThreadId,
-				int32 BinIndex,
+				const uint32 ThreadId,
+				const int32 BinIndex,
 				int32& CurrentSlot)
 			{
 				const int32 PageIndex = Slots[CurrentSlot].PageIndex;
@@ -704,9 +812,9 @@ namespace MallocBinnedSimulation::V5_9_1
 				return true;
 			}
 
-			bool TakePoolSlot(int32 BinIndex, int32& SlotIndex, int32& PageIndex)
+			bool TakePoolSlot(const int32 BinIndex, int32& SlotIndex, int32& PageIndex)
 			{
-				for (int32 CandidatePage : Bins[BinIndex].Pages)
+				for (const int32 CandidatePage : Bins[BinIndex].Pages)
 				{
 					if (Pages[CandidatePage].bActive && !Pages[CandidatePage].FreeSlots.IsEmpty())
 					{
@@ -717,7 +825,7 @@ namespace MallocBinnedSimulation::V5_9_1
 				return false;
 			}
 
-			bool TakePoolSlotFromPage(int32 PageIndex, int32& SlotIndex)
+			bool TakePoolSlotFromPage(const int32 PageIndex, int32& SlotIndex)
 			{
 				FPoolPage& Page = Pages[PageIndex];
 				if (!Page.bActive || Page.FreeSlots.IsEmpty())
@@ -730,20 +838,32 @@ namespace MallocBinnedSimulation::V5_9_1
 				return true;
 			}
 
-			bool CreatePoolPage(int32 BinIndex, int32& PageIndex)
+			bool CreatePoolPage(const int32 BinIndex, int32& PageIndex) // TODO: Rename to BinPage, confirm if makes sense
 			{
 				const uint32 BinSize = Bins[BinIndex].Definition.SizeBytes;
 				uint64 SlotCount = Config.Environment.BinnedPageSizeBytes / BinSize;
-				if (SlotCount * BinSize + Config.PoolHeaderSizeBytes > Config.Environment.BinnedPageSizeBytes)
+				const uint64 RequiredBytes = SlotCount * BinSize + Config.PoolHeaderSizeBytes;
+				Bins[BinIndex].FirstBinIsPoolHeader = RequiredBytes > Config.Environment.BinnedPageSizeBytes;
+				if (Bins[BinIndex].FirstBinIsPoolHeader)
 				{
+					// This code is risky if min value of BinSize is not 16, leaving as this for simplicity assuming two invariants:
+					// - BinSize is a non-zero multiple of 16
+					// - PoolHeaderSizeBytes is 16
+					Bins[BinIndex].LeftoverPageSlack = Config.Environment.BinnedPageSizeBytes - (RequiredBytes - BinSize);
 					--SlotCount;
 				}
+				else
+				{
+					Bins[BinIndex].LeftoverPageSlack = Config.Environment.BinnedPageSizeBytes - RequiredBytes;
+				}
+				
 				if (SlotCount == 0)
 				{
 					return Fail(TEXT("invalid_pool_capacity"), TEXT("The configured bin and page geometry produces an invalid pool capacity."));
 				}
 				if (SlotCount > static_cast<uint64>(MAX_int32 - Slots.Num()) ||
-					Pages.Num() == MAX_int32 || Bins[BinIndex].Pages.Num() == MAX_int32)
+					Pages.Num() == MAX_int32 ||
+					Bins[BinIndex].Pages.Num() == MAX_int32)
 				{
 					return Fail(TEXT("pool_container_limit"), TEXT("The configured pool exceeds the simulation container limits."));
 				}
@@ -753,7 +873,7 @@ namespace MallocBinnedSimulation::V5_9_1
 				{
 					return false;
 				}
-				RecordMetadataAddress(SyntheticAddress);
+				// RecordMetadataAddress(SyntheticAddress); // TODO: Use the new functions
 
 				FPoolPage Page;
 				Page.BackendBytes = Config.Environment.BinnedPageSizeBytes;
@@ -846,50 +966,78 @@ namespace MallocBinnedSimulation::V5_9_1
 				NextSyntheticAddress = NextSyntheticAddressAligned + AllocationBytes;
 				return true;
 			}
-
-			void RecordMetadataAddress(const uint64 Address)
+			
+			bool RecordMetadataUsage(const uint64 RecordedAddress)
 			{
-				const uint64 RelativeAddress = Address - Config.Environment.AddressSpaceStart;
-				const uint64 CollisionKey = RelativeAddress >> MetadataHashKeyShift;
-				const uint64 BucketIndex = CollisionKey & (MaxHashBuckets - 1);
-				TSet<uint64>* Existing = BucketKeys.Find(BucketIndex);
-				if (!Existing)
+				if (RecordedAddress < Config.Environment.AddressSpaceStart)
 				{
-					BucketKeys.Add(BucketIndex, TSet<uint64>{ CollisionKey });
-				}
-				else if (!Existing->Contains(CollisionKey))
-				{
-					Existing->Add(CollisionKey);
-					++AdditionalHashBucketEntries;
+					return Fail(TEXT("invalid_address"), TEXT("Recorded address is below AddressSpaceStart."));
 				}
 
-				if (!PoolInfoKeys.Contains(CollisionKey))
+				const uint64 RelativeAddress = RecordedAddress - Config.Environment.AddressSpaceStart;
+				const FPointerMetadata UnpackedPointer = PointerMetadataUnpacker.FromPointer(RelativeAddress);
+				TSet<FPointerMetadata, FPointerLocationKeyFuncs>* Bucket = BucketKeys.Find(UnpackedPointer.HashBucketIndex);
+
+				// First time using this Bucket
+				if (!Bucket)
 				{
-					PoolInfoKeys.Add(CollisionKey);
-					++Result.Metadata.PoolInfoArrayCount;
+					if (!Add(Result.Metadata.PoolInfoArrayBytes, Config.Environment.BinnedPageSizeBytes) ||
+						!Add(Result.Metadata.PoolInfoArrayCount, NumPoolsPerAddressPage))
+					{
+						return Fail(TEXT("metadata_overflow"), TEXT("Metadata requested exceed the range supported by the simulator."));
+					}
+
+					TSet<FPointerMetadata, FPointerLocationKeyFuncs>& NewBucket = BucketKeys.Add(UnpackedPointer.HashBucketIndex);
+					NewBucket.Add(UnpackedPointer);
+					return true;
 				}
+
+				// Existing bucket: check for location collisions
+				if (Bucket->Contains(UnpackedPointer))
+				{
+					if (!RemainingExtraHashBuckets)
+					{
+						uint64 AddedBytes = 0;
+						if (!Multiply(HashBucketRecordBytes, NumHashBucketsPerAddressPage, AddedBytes) ||
+							!Add(Result.Metadata.HashBucketBytes, AddedBytes))
+						{
+							return Fail(TEXT("hash_table_grow_by_collision_failed"), TEXT("hash-table failed after collision because of the new size overflows the supported byte range."));
+						}
+						RemainingExtraHashBuckets = NumHashBucketsPerAddressPage;
+					}
+					--RemainingExtraHashBuckets;
+				}
+				else
+				{
+					Bucket->Add(UnpackedPointer);
+				}
+
+				return true;
 			}
+			
+			bool ReleaseMetadataUsage(const uint64 RecordedAddress)
+			{
+				if (RecordedAddress < Config.Environment.AddressSpaceStart)
+				{
+					return Fail(TEXT("invalid_address"), TEXT("Recorded address is below AddressSpaceStart."));
+				}
 
+				const uint64 RelativeAddress = RecordedAddress - Config.Environment.AddressSpaceStart;
+				const FPointerMetadata UnpackedPointer = PointerMetadataUnpacker.FromPointer(RelativeAddress);
+
+				if (TSet<FPointerMetadata, FPointerLocationKeyFuncs>* Bucket = BucketKeys.Find(UnpackedPointer.HashBucketIndex))
+				{
+					Bucket->Remove(UnpackedPointer);
+				}
+				
+				return true;
+			}
+			
 			bool BuildSummaries()
 			{
 				const uint64 BucketEntriesPerChunk = std::max<uint64>(
 					1, Config.Environment.BinnedAllocationGranularityBytes / HashBucketRecordBytes);
-				const uint64 CollisionChunks =
-					(AdditionalHashBucketEntries + BucketEntriesPerChunk - 1) / BucketEntriesPerChunk;
-				if (!Multiply(CollisionChunks, Config.Environment.BinnedAllocationGranularityBytes,
-						Result.Metadata.CollisionHashBucketBytes) ||
-					!Multiply(Result.Metadata.PoolInfoArrayCount, PoolInfoArraySizeBytes,
-						Result.Metadata.PoolInfoArrayBytes))
-				{
-					return Fail(TEXT("metadata_size_overflow"), TEXT("Modeled metadata totals exceed the supported byte range."));
-				}
-				if (!Add(Result.Backend.MetadataRequests, CollisionChunks) ||
-					!Add(Result.Backend.MetadataRequests, Result.Metadata.PoolInfoArrayCount) ||
-					!Add(Result.Backend.MetadataRequestedBytes, Result.Metadata.CollisionHashBucketBytes) ||
-					!Add(Result.Backend.MetadataRequestedBytes, Result.Metadata.PoolInfoArrayBytes))
-				{
-					return Fail(TEXT("metadata_size_overflow"), TEXT("Modeled metadata backend requests exceed the supported range."));
-				}
+				const uint64 CollisionChunks = (AdditionalHashBucketEntries + BucketEntriesPerChunk - 1) / BucketEntriesPerChunk;
 
 				for (int32 Index = 0; Index < Bins.Num(); ++Index)
 				{
@@ -936,9 +1084,8 @@ namespace MallocBinnedSimulation::V5_9_1
 					Metrics.PoolPageSlackBytes = Metrics.PoolReservedBytes - Metrics.TotalPoolSlotCapacityBytes;
 					Result.Bins.Add(Metrics);
 				}
-				if (!Add(Result.Metadata.ModeledMetadataBytes, Result.Metadata.InitialHashTableBytes) ||
-					!Add(Result.Metadata.ModeledMetadataBytes, Result.Metadata.CollisionHashBucketBytes) ||
-					!Add(Result.Metadata.ModeledMetadataBytes, Result.Metadata.PoolInfoArrayBytes))
+				
+				if (!Add(Result.Metadata.HashBucketBytes, Result.Metadata.PoolInfoArrayBytes))
 				{
 					return Fail(TEXT("metadata_size_overflow"), TEXT("Total modeled metadata exceeds the supported byte range."));
 				}
@@ -985,14 +1132,17 @@ namespace MallocBinnedSimulation::V5_9_1
 			TArray<FPoolPage> Pages;
 			TMap<uint32, TArray<FThreadBinCache>> ThreadCaches;
 			TMap<uint64, FAllocationState> Allocations;
-			TMap<uint64, TSet<uint64>> BucketKeys;
-			TSet<uint64> PoolInfoKeys;
+
+			// Metadata related
+			TMap</*BucketIndex*/ uint64, TSet<FPointerMetadata, FPointerLocationKeyFuncs>> BucketKeys;
 			uint64 PoolInfoRecordBytes = 0;
 			uint64 HashBucketRecordBytes = 0;
 			uint64 NumPoolsPerAddressPage = 0;
-			uint64 PoolInfoArraySizeBytes = 0;
+			uint64 NumHashBucketsPerAddressPage = 0;
+			uint64 RemainingExtraHashBuckets = 0; // Only relevant when collisions
 			uint64 MaxHashBuckets = 0;
-			uint32 MetadataHashKeyShift = 0;
+			FPointerMetadataUnpacker PointerMetadataUnpacker;
+			
 			uint64 AdditionalHashBucketEntries = 0;
 			uint64 NextSyntheticAddress = 0;
 			uint64 AddressSpanBytes = 0;

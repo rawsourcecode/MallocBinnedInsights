@@ -307,9 +307,8 @@ namespace
 			const FReplayResult SmallResult = Replay(Small, FReplayInput{});
 			const FReplayResult LargeResult = Replay(Large, FReplayInput{});
 			Check(SmallResult.bValid && LargeResult.bValid, TEXT("valid system environments replay"));
-			Check(LargeResult.Metadata.InitialHashTableBytes > SmallResult.Metadata.InitialHashTableBytes,
+			Check(LargeResult.Metadata.HashBucketBytes > SmallResult.Metadata.HashBucketBytes,
 				  TEXT("larger address range increases the modeled hash table size"));
-			Check(SmallResult.Metadata.bUsesSyntheticAddressPlacement, TEXT("metadata estimate discloses synthetic addresses"));
 		}
 
 		void TestPowerOfTwoBoundaries()

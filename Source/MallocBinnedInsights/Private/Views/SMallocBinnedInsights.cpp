@@ -801,11 +801,11 @@ namespace UE::Insights::MemoryProfiler::MallocBinned
 				SNew(STextBlock)
 				.Text(FText::Format(LOCTEXT("TraceReplaySummary",
 					"Live requested: {0} | Live capacity: {1} | Modeled metadata: {2}\n"
-					"Small-pool requests: {3} | Large requests: {4} | Metadata requests: {5}\n"
+					"Small-pool requests: {3} | Large requests: {4} \n"
 					"Large allocations: {6} live, {7} requested, {8} capacity"),
 					FText::AsMemory(Result.LiveRequestedBytes), FText::AsMemory(Result.LiveCapacityBytes),
-					FText::AsMemory(Result.Metadata.ModeledMetadataBytes), FText::AsNumber(Result.Backend.SmallPoolRequests),
-					FText::AsNumber(Result.Backend.LargeRequests), FText::AsNumber(Result.Backend.MetadataRequests),
+					FText::AsMemory(Result.Metadata.HashBucketBytes), FText::AsNumber(Result.Backend.SmallPoolRequests),
+					FText::AsNumber(Result.Backend.LargeRequests),
 					FText::AsNumber(Result.LargeAllocations.LiveAllocations),
 					FText::AsMemory(Result.LargeAllocations.LiveRequestedBytes),
 					FText::AsMemory(Result.LargeAllocations.LiveBackendBytes)))
